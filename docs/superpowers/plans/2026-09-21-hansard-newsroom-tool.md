@@ -118,7 +118,11 @@ PASSAGE_COLUMNS = [
 
 
 def connect(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    # check_same_thread=False: FastAPI dispatches sync endpoints on a worker
+    # threadpool, so the connection opened at startup is used from other
+    # threads. Callers that share one connection across threads must serialise
+    # access themselves (the Retriever holds a lock for this reason).
+    conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
@@ -694,6 +698,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'newsroom.retriever'`.
 
 `newsroom/retriever.py`:
 ```python
+import threading
 from dataclasses import dataclass
 
 from newsroom import schema
@@ -727,6 +732,10 @@ class Retriever:
     def __init__(self, db_path: str, embedder: Embedder):
         self.conn = schema.connect(db_path)
         self.embedder = embedder
+        # One shared connection is reused across FastAPI's worker threads;
+        # serialise every query through this lock (SQLite forbids concurrent
+        # use of one connection).
+        self._lock = threading.Lock()
         idx_provider = schema.get_meta(self.conn, "embed_provider")
         idx_dim = schema.get_meta(self.conn, "embed_dim")
         if idx_provider is not None and (
@@ -763,11 +772,12 @@ class Retriever:
         return Candidate(*[c if c is not None else "" for c in row])
 
     def search(self, query: str, top_n: int = 6) -> list[Candidate]:
-        ordered: list[str] = []
-        for sid in self._keyword_ids(query, top_n) + self._vector_ids(query, top_n):
-            if sid not in ordered:
-                ordered.append(sid)
-        return [self._hydrate(sid) for sid in ordered[:top_n]]
+        with self._lock:
+            ordered: list[str] = []
+            for sid in self._keyword_ids(query, top_n) + self._vector_ids(query, top_n):
+                if sid not in ordered:
+                    ordered.append(sid)
+            return [self._hydrate(sid) for sid in ordered[:top_n]]
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
@@ -1434,7 +1444,7 @@ git commit -m "feat(newsroom): FastAPI orchestration, guard wiring, rate limiter
 - Consumes: `indexer.build_index`, `retriever.Retriever`, `answerer` (subclassed to select deterministically), `app.create_app`.
 - Produces: an end-to-end regression suite proving (a) known questions yield the expected verbatim quote with correct attribution, and (b) an out-of-corpus question refuses.
 
-This task builds a small **real-text** fixture (a dozen hand-picked passages from actual sittings) and drives the whole path with a deterministic answerer that picks the best keyword-overlap candidate — so retrieval + guard + orchestration are exercised without a live model.
+This task builds a small realistic **synthetic** fixture (~a dozen representative passages — test data, not claimed-real quotes) and drives the whole path with a deterministic answerer that picks the best keyword-overlap candidate — so retrieval + guard + orchestration are exercised without a live model. Because it drives the app through FastAPI's `TestClient` (which dispatches the sync endpoint on a worker thread), this suite also exercises the real cross-thread SQLite path — it must run against the actual `schema.connect`/`Retriever` (which are thread-safe: `check_same_thread=False` + a lock), NOT a monkeypatched sqlite.
 
 - [ ] **Step 1: Create the fixture**
 
