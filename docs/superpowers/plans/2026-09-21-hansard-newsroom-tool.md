@@ -963,21 +963,52 @@ git commit -m "feat(newsroom): Gemini answerer that selects and quotes candidate
 
 ---
 
-### Task 8: FastAPI app, orchestration & page
+### Task 8: FastAPI app, orchestration, rate limiter & page
 
 **Files:**
+- Create: `newsroom/ratelimit.py`
 - Create: `newsroom/app.py`
 - Create: `newsroom/templates/index.html`
-- Test: `tests/newsroom/test_app.py`
+- Test: `tests/newsroom/test_ratelimit.py`, `tests/newsroom/test_app.py`
 
 **Interfaces:**
 - Consumes: `retriever.Retriever`, `answerer.Answerer`, `guard.verify`, `schema.get_meta`, `schema.connect`.
 - Produces:
-  - `create_app(retriever, answerer, indexed_through: str) -> FastAPI` — dependency-injected factory (tests pass fakes; production wires real objects from env).
+  - `class RateLimiter(limit: int = 300, window_seconds: int = 60, now=time.monotonic)` with `allow(key: str) -> bool` — fixed-window per-key counter; `now` is injectable so tests use a fake clock. In-memory per-process (acceptable for a v1 internal audience; a shared store is a later concern).
+  - `create_app(retriever, answerer, indexed_through: str, rate_limiter: RateLimiter | None = None) -> FastAPI` — dependency-injected factory (tests pass fakes; production wires real objects from env). Defaults to `RateLimiter()` when none is passed.
   - `GET /` — serves the search page with the freshness banner.
-  - `POST /ask` (form field `question`) — orchestrates retrieve → answer → guard; returns JSON `{"status": "quote"|"refusal", ...}`. On a verified quote: `{"status":"quote","quote","speaker","date","party","official_link","source","status_tier","speech_id"}`. On refusal/guard-reject/model-failure: `{"status":"refusal","candidates":[{speaker,date,text,official_link}, ...]}` (raw top candidates so the reporter can judge).
+  - `POST /ask` (form field `question`) — rate-limits by client IP (HTTP 429 JSON `{"status":"rate_limited"}` when exceeded), then orchestrates retrieve → answer → guard; returns JSON `{"status": "quote"|"refusal", ...}`. On a verified quote: `{"status":"quote","quote","speaker","date","party","official_link","source","status_tier","speech_id"}`. On refusal/guard-reject/model-failure: `{"status":"refusal","candidates":[{speaker,date,text,official_link}, ...]}` (raw top candidates so the reporter can judge).
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Write the failing tests**
+
+`tests/newsroom/test_ratelimit.py`:
+```python
+from newsroom.ratelimit import RateLimiter
+
+
+def test_allows_up_to_limit_then_blocks():
+    t = [0.0]
+    rl = RateLimiter(limit=2, window_seconds=60, now=lambda: t[0])
+    assert rl.allow("ip1") is True
+    assert rl.allow("ip1") is True
+    assert rl.allow("ip1") is False        # third in the window is blocked
+
+
+def test_window_resets():
+    t = [0.0]
+    rl = RateLimiter(limit=1, window_seconds=60, now=lambda: t[0])
+    assert rl.allow("ip1") is True
+    assert rl.allow("ip1") is False
+    t[0] = 61.0                            # advance past the window
+    assert rl.allow("ip1") is True
+
+
+def test_keys_are_independent():
+    t = [0.0]
+    rl = RateLimiter(limit=1, window_seconds=60, now=lambda: t[0])
+    assert rl.allow("ip1") is True
+    assert rl.allow("ip2") is True         # different key, own budget
+```
 
 `tests/newsroom/test_app.py`:
 ```python
@@ -985,6 +1016,7 @@ from fastapi.testclient import TestClient
 
 from newsroom.retriever import Candidate
 from newsroom.app import create_app
+from newsroom.ratelimit import RateLimiter
 
 
 class FakeRetriever:
@@ -1046,14 +1078,54 @@ def test_ask_with_no_candidates_refuses():
                      indexed_through="2024-05-07")
     r = TestClient(app).post("/ask", data={"question": "nothing here"})
     assert r.json()["status"] == "refusal"
+
+
+def test_ask_is_rate_limited():
+    # limit=1: the second request from the same TestClient IP is blocked
+    app = create_app(FakeRetriever([]), FakeAnswerer({"refusal": True}),
+                     indexed_through="2024-05-07",
+                     rate_limiter=RateLimiter(limit=1, window_seconds=60))
+    client = TestClient(app)
+    assert client.post("/ask", data={"question": "a"}).status_code == 200
+    blocked = client.post("/ask", data={"question": "b"})
+    assert blocked.status_code == 429
+    assert blocked.json()["status"] == "rate_limited"
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 2: Run tests to verify they fail**
 
-Run: `pytest tests/newsroom/test_app.py -v`
-Expected: FAIL — `ModuleNotFoundError: No module named 'newsroom.app'`.
+Run: `pytest tests/newsroom/test_ratelimit.py tests/newsroom/test_app.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'newsroom.ratelimit'` / `'newsroom.app'`.
 
 - [ ] **Step 3: Write minimal implementation**
+
+`newsroom/ratelimit.py`:
+```python
+import time
+
+
+class RateLimiter:
+    """Fixed-window per-key counter. In-memory, per-process."""
+
+    def __init__(self, limit: int = 300, window_seconds: int = 60,
+                 now=time.monotonic):
+        self.limit = limit
+        self.window = window_seconds
+        self._now = now
+        self._buckets: dict[str, tuple[int, int]] = {}  # key -> (window_start, count)
+
+    def allow(self, key: str) -> bool:
+        now = self._now()
+        window_id = int(now // self.window)
+        start, count = self._buckets.get(key, (window_id, 0))
+        if start != window_id:
+            start, count = window_id, 0
+        if count >= self.limit:
+            self._buckets[key] = (start, count)
+            return False
+        self._buckets[key] = (start, count + 1)
+        return True
+```
 
 `newsroom/templates/index.html`:
 ```html
@@ -1096,10 +1168,11 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'newsroom.app'`.
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from newsroom import guard
+from newsroom.ratelimit import RateLimiter
 
 _TEMPLATE = (Path(__file__).parent / "templates" / "index.html").read_text()
 
@@ -1111,15 +1184,20 @@ def _candidate_payload(candidates):
              "official_link": c.official_link} for c in candidates]
 
 
-def create_app(retriever, answerer, indexed_through: str) -> FastAPI:
+def create_app(retriever, answerer, indexed_through: str,
+               rate_limiter: RateLimiter | None = None) -> FastAPI:
     app = FastAPI()
+    limiter = rate_limiter or RateLimiter()
 
     @app.get("/", response_class=HTMLResponse)
     def home():
         return _TEMPLATE.replace("{indexed_through}", indexed_through or "unknown")
 
     @app.post("/ask")
-    def ask(question: str = Form(...)):
+    def ask(request: Request, question: str = Form(...)):
+        client_ip = request.client.host if request.client else "unknown"
+        if not limiter.allow(client_ip):
+            return JSONResponse({"status": "rate_limited"}, status_code=429)
         candidates = retriever.search(question, top_n=TOP_N)
         if not candidates:
             return JSONResponse({"status": "refusal", "candidates": []})
@@ -1158,16 +1236,17 @@ def build_production_app() -> FastAPI:
     )
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 4: Run tests to verify they pass**
 
-Run: `pytest tests/newsroom/test_app.py -v`
-Expected: PASS (4 tests).
+Run: `pytest tests/newsroom/test_ratelimit.py tests/newsroom/test_app.py -v`
+Expected: PASS (3 ratelimit + 5 app = 8 tests).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add newsroom/app.py newsroom/templates/index.html tests/newsroom/test_app.py
-git commit -m "feat(newsroom): FastAPI orchestration, guard wiring, and search page"
+git add newsroom/ratelimit.py newsroom/app.py newsroom/templates/index.html \
+        tests/newsroom/test_ratelimit.py tests/newsroom/test_app.py
+git commit -m "feat(newsroom): FastAPI orchestration, guard wiring, rate limiter, and search page"
 ```
 
 ---
@@ -1360,10 +1439,10 @@ git commit -m "chore(newsroom): container, deploy docs, and index-refresh CI ste
 - Error handling (zero candidates, guard reject, API failure, malformed JSON, freshness banner) → Tasks 7, 8. ✓
 - Testing (exhaustive substring, golden set, refusal, attribution, freshness) → Tasks 6, 8, 9. ✓
 - Cloud Run + fortnightly refresh → Task 10. ✓
-- Rate limit (spec error-handling row) → **gap**: not yet a task step. Acceptable for v1 first cut since Cloud Run + a shared internal audience is low-risk; add a simple per-IP limiter in Task 8 as a follow-up if needed. Flagged here rather than silently dropped.
+- Rate limit (spec error-handling row) → Task 8 (`RateLimiter`, per-IP, HTTP 429). ✓ (In-memory per-process; a shared store across Cloud Run instances is a noted later concern, not a v1 blocker.)
 
 **2. Placeholder scan:** No "TBD/TODO/handle edge cases" in code steps; all code blocks are concrete. Task 9 fixture and Task 10 workflow require confirming real values (fixture text, workflow filename, secret names) — these are genuine environment facts to verify at execution, not vague instructions, and each says exactly what to confirm.
 
-**3. Type consistency:** `Candidate` fields identical across Tasks 5–9. `VerifiedQuote` produced in Task 6, consumed in Task 8. `answer()` returns `{"quote","speech_id","relevance"}`|`{"refusal":True}` consistently in Tasks 7–9. `create_app(retriever, answerer, indexed_through)` signature identical in Tasks 8–9. `build_index(csv_path, db_path, embedder)` identical in Tasks 4, 5, 9. Embedder `_embed_raw` override contract identical across Tasks 3, 4, 5, 9. ✓
+**3. Type consistency:** `Candidate` fields identical across Tasks 5–9. `VerifiedQuote` produced in Task 6, consumed in Task 8. `answer()` returns `{"quote","speech_id","relevance"}`|`{"refusal":True}` consistently in Tasks 7–9. `create_app(retriever, answerer, indexed_through, rate_limiter=None)` — Task 9 calls it with three positional args (limiter defaults), consistent with Task 8. `build_index(csv_path, db_path, embedder)` identical in Tasks 4, 5, 9. Embedder `_embed_raw` override contract identical across Tasks 3, 4, 5, 9. ✓
 
-One known follow-up (rate limiting) is flagged above rather than hidden.
+All spec rows now map to a task; no known gaps remain.
