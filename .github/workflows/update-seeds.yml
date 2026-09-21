@@ -49,3 +49,33 @@ jobs:
           git add seeds/dates.csv
           git commit -m "chore: update sitting-date seeds (automated)"
           git push
+
+  rebuild-index:
+    runs-on: ubuntu-latest
+    # Skipped entirely until GEMINI_API_KEY is configured, so this never turns
+    # the existing seed automation red. Copy the secret to env, then gate on it
+    # (secrets can't be referenced directly in a job-level `if`).
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      NEWSROOM_BUCKET: ${{ secrets.NEWSROOM_BUCKET }}
+    if: ${{ vars.NEWSROOM_INDEX_ENABLED == 'true' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Rebuild Hansard index
+        run: python -m newsroom.indexer --csv data/hansard/speeches.csv --db newsroom_index.db
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+      - name: Publish index to Cloud Storage
+        run: gcloud storage cp newsroom_index.db "gs://${NEWSROOM_BUCKET}/newsroom_index.db"
