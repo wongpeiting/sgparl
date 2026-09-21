@@ -552,8 +552,12 @@ def build_index(csv_path: str, db_path: str, embedder: Embedder) -> int:
             "INSERT INTO passages_fts (speech_id, text, speaker) VALUES (?,?,?)",
             (sid, r["text"], r.get("member_name") or ""),
         )
+        # sqlite-vec's vec0 does NOT honour INSERT OR REPLACE (it raises a
+        # UNIQUE constraint on a duplicate primary key), so delete-then-insert
+        # here too, keeping the rebuild idempotent.
+        conn.execute("DELETE FROM passages_vec WHERE speech_id = ?", (sid,))
         conn.execute(
-            "INSERT OR REPLACE INTO passages_vec (speech_id, embedding) VALUES (?,?)",
+            "INSERT INTO passages_vec (speech_id, embedding) VALUES (?,?)",
             (sid, serialize(vec)),
         )
         if date > max_date:
