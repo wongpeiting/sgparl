@@ -141,7 +141,7 @@ def create_schema(conn: sqlite3.Connection, embed_dim: int = EMBED_DIM) -> None:
     """)
     conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts
-        USING fts5(speech_id UNINDEXED, text, speaker, content='')
+        USING fts5(speech_id UNINDEXED, text, speaker)
     """)
     conn.execute(f"""
         CREATE VIRTUAL TABLE IF NOT EXISTS passages_vec
