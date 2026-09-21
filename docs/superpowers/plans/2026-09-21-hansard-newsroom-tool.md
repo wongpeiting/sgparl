@@ -1568,37 +1568,57 @@ CMD ["uvicorn", "newsroom.app:build_production_app", "--factory", \
      "--host", "0.0.0.0", "--port", "8080"]
 ```
 
-- [ ] **Step 2: Smoke-test the container build and index build locally**
+- [ ] **Step 2: Smoke-test the container build**
 
 Run:
 ```bash
 docker build -f newsroom/Dockerfile -t hansard-newsroom .
 ```
-Expected: image builds successfully.
+Expected: image builds successfully. (If the build is prohibitively slow or the network blocks pip in the sandbox, validate the Dockerfile is well-formed and report that the full build must be run at deploy — do not block the task on it.)
 
-Then verify the indexer runs end-to-end against real data (default embed provider is `gemini`, so requires `GEMINI_API_KEY`):
-```bash
-GEMINI_API_KEY=$KEY python -m newsroom.indexer --csv data/hansard/speeches.csv --db /tmp/newsroom_index.db
-```
-Expected: prints `Indexed <N> passages into /tmp/newsroom_index.db (embed provider: gemini)`.
+The full index build (`python -m newsroom.indexer ...`) requires a real `GEMINI_API_KEY` and is a **deploy-time** step, not something to run here — document it in the README rather than executing it.
 
 - [ ] **Step 3: Write the deployment README**
 
 `newsroom/README.md`: document (a) building the index (`python -m newsroom.indexer`, honouring `NEWSROOM_EMBED_PROVIDER`), (b) running locally (`uvicorn newsroom.app:build_production_app --factory`), (c) the config env vars (`NEWSROOM_LLM_PROVIDER`, `NEWSROOM_EMBED_PROVIDER`, optional `NEWSROOM_LLM_MODEL`, `GEMINI_API_KEY`/`OPENAI_API_KEY`, `NEWSROOM_DB`), (d) that the embed provider must be the same for indexing and serving (the server fails fast on mismatch), (e) that model IDs deprecate fast — re-confirm and set `NEWSROOM_LLM_MODEL` at deploy, (f) deploying to Cloud Run with the index mounted from Cloud Storage, and (g) that `source`/`status` exist for a future provisional live-transcript tier.
 
-- [ ] **Step 4: Extend the fortnightly Action**
+- [ ] **Step 4: Add a secret-gated index-rebuild job to the fortnightly Action**
 
-Inspect `.github/workflows/` to find the seed-refresh workflow. Add a step, after the seed refresh, that runs the indexer and uploads the DB to Cloud Storage:
+The existing workflow is `.github/workflows/update-seeds.yml` (Python 3.12; job `update-seeds` runs `python -m sgparl --update-seeds` and pushes). Do **not** append steps to that job — the rebuild needs secrets (`GEMINI_API_KEY`, `NEWSROOM_BUCKET`, GCP auth) that don't exist yet, and a failing appended step would break the working seed automation. Instead add a **separate, independent job** to the same file, gated so it is *skipped* (not failed) until the secrets are configured. Add this job alongside `update-seeds` (do not add `needs:` — the jobs must be independent so a skipped/failing rebuild never affects the seed push):
+
 ```yaml
+  rebuild-index:
+    runs-on: ubuntu-latest
+    # Skipped entirely until GEMINI_API_KEY is configured, so this never turns
+    # the existing seed automation red. Copy the secret to env, then gate on it
+    # (secrets can't be referenced directly in a job-level `if`).
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      NEWSROOM_BUCKET: ${{ secrets.NEWSROOM_BUCKET }}
+    if: ${{ vars.NEWSROOM_INDEX_ENABLED == 'true' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
       - name: Rebuild Hansard index
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python -m newsroom.indexer --csv data/hansard/speeches.csv --db newsroom_index.db
-
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
       - name: Publish index to Cloud Storage
-        run: gcloud storage cp newsroom_index.db gs://${{ secrets.NEWSROOM_BUCKET }}/newsroom_index.db
+        run: gcloud storage cp newsroom_index.db "gs://${NEWSROOM_BUCKET}/newsroom_index.db"
 ```
-(Reuse the repo's existing Google auth step if present; otherwise add `google-github-actions/auth`. Confirm secret names during implementation.)
+
+The `if: ${{ vars.NEWSROOM_INDEX_ENABLED == 'true' }}` gate means the job no-ops until the user sets that repository variable AND the `GEMINI_API_KEY` / `NEWSROOM_BUCKET` / `GCP_SA_KEY` secrets. Document these four names in `newsroom/README.md` under an "Activating the fortnightly index rebuild" heading. (The exact secret names are the recommended defaults — the user confirms/renames them when they wire up GCP.)
 
 - [ ] **Step 5: Commit**
 
