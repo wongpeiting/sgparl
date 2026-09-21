@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Hansard Quote Finder</title></head>
+<body>
+  <h1>Hansard Quote Finder</h1>
+  <p><small>Hansard indexed through {indexed_through}. Newer sittings are not yet searchable.</small></p>
+  <form onsubmit="ask(event)">
+    <input id="q" name="question" size="60" placeholder="What did Ong Ye Kung say about ElderShield?">
+    <button>Ask</button>
+  </form>
+  <div id="out"></div>
+  <script>
+  async function ask(e){
+    e.preventDefault();
+    const r = await fetch('/ask', {method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'question='+encodeURIComponent(document.getElementById('q').value)});
+    const d = await r.json();
+    const out = document.getElementById('out');
+    if(d.status==='quote'){
+      out.innerHTML = '<blockquote>'+d.quote+'</blockquote><p>— '+d.speaker+
+        ', '+d.date+' · <a href="'+d.official_link+'">official record</a> ['+
+        d.status_tier+']</p>';
+    } else {
+      out.innerHTML = '<p>No verbatim match found. Closest passages:</p>' +
+        d.candidates.map(c=>'<blockquote>'+c.text+'<br><small>'+c.speaker+', '+
+          c.date+' · <a href="'+c.official_link+'">source</a></small></blockquote>').join('');
+    }
+  }
+  </script>
+</body>
+</html>
