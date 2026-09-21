@@ -23,7 +23,7 @@
   - The fabrication guard and all orchestration are provider-agnostic: every provider's output passes through the identical deterministic guard.
 - **Config / env vars:** `NEWSROOM_LLM_PROVIDER`, `NEWSROOM_EMBED_PROVIDER` (`gemini`|`openai`); optional `NEWSROOM_LLM_MODEL` (override the generation model ID); `GEMINI_API_KEY` and/or `OPENAI_API_KEY` for whichever providers are in use; `NEWSROOM_DB` (index path).
 - **Git:** never add a `Co-Authored-By` / co-author trailer to any commit (user global rule). Work on branch `hansard-newsroom-tool`.
-- **Dependencies to add** to `requirements.txt`: `fastapi>=0.115`, `uvicorn>=0.30`, `google-genai>=0.3`, `openai>=1.0`, `sqlite-vec>=0.1`, `httpx>=0.27` (FastAPI TestClient). `pytest` is already present.
+- **Dependencies to add** to `requirements.txt`: `fastapi>=0.115`, `uvicorn>=0.30`, `google-genai>=0.3`, `openai>=1.0`, `sqlite-vec>=0.1`, `httpx>=0.27` (FastAPI TestClient), `python-multipart>=0.0.9` (required by FastAPI `Form(...)` for the `POST /ask` form field). `pytest` is already present.
 
 ---
 
