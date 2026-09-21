@@ -481,6 +481,24 @@ def test_build_index_populates_fts(tmp_path):
         "SELECT speech_id FROM passages_fts WHERE passages_fts MATCH 'ElderShield'"
     ).fetchone()
     assert hit[0] == "s1"
+
+
+def test_build_index_is_idempotent_on_rerun(tmp_path):
+    csv_path = str(tmp_path / "speeches.csv")
+    db_path = str(tmp_path / "idx.db")
+    _write_csv(csv_path, [
+        {"date": "2024-05-07", "speech_id": "s1", "member_name": "Ong Ye Kung",
+         "text": "We will strengthen ElderShield.", "is_noise": "False"},
+    ])
+    indexer.build_index(csv_path, db_path, FakeEmbedder(api_key="x"))
+    indexer.build_index(csv_path, db_path, FakeEmbedder(api_key="x"))  # rebuild
+    conn = schema.connect(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM passages").fetchone()[0] == 1
+    # no duplicate FTS rows for the same speech_id
+    fts_hits = conn.execute(
+        "SELECT speech_id FROM passages_fts WHERE passages_fts MATCH 'ElderShield'"
+    ).fetchall()
+    assert fts_hits == [("s1",)]
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -526,6 +544,10 @@ def build_index(csv_path: str, db_path: str, embedder: Embedder) -> int:
              r.get("party") or None, r.get("gender") or None, link,
              "hansard", "official"),
         )
+        # FTS5 has no primary key to REPLACE on, so delete any prior row for
+        # this speech_id first — keeps a rebuild idempotent, matching the
+        # INSERT OR REPLACE on passages/passages_vec.
+        conn.execute("DELETE FROM passages_fts WHERE speech_id = ?", (sid,))
         conn.execute(
             "INSERT INTO passages_fts (speech_id, text, speaker) VALUES (?,?,?)",
             (sid, r["text"], r.get("member_name") or ""),
@@ -564,7 +586,7 @@ if __name__ == "__main__":
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/newsroom/test_indexer.py -v`
-Expected: PASS (2 tests).
+Expected: PASS (3 tests).
 
 - [ ] **Step 5: Commit**
 
