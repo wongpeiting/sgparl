@@ -10,6 +10,14 @@
   </form>
   <div id="out"></div>
   <script>
+  function esc(s){
+    return String(s==null?'':s)
+      .replace(/&/g,'&amp;')
+      .replace(/</g,'&lt;')
+      .replace(/>/g,'&gt;')
+      .replace(/"/g,'&quot;')
+      .replace(/'/g,'&#39;');
+  }
   async function ask(e){
     e.preventDefault();
     const r = await fetch('/ask', {method:'POST',
@@ -18,13 +26,13 @@
     const d = await r.json();
     const out = document.getElementById('out');
     if(d.status==='quote'){
-      out.innerHTML = '<blockquote>'+d.quote+'</blockquote><p>— '+d.speaker+
-        ', '+d.date+' · <a href="'+d.official_link+'">official record</a> ['+
-        d.status_tier+']</p>';
+      out.innerHTML = '<blockquote>'+esc(d.quote)+'</blockquote><p>— '+esc(d.speaker)+
+        ', '+esc(d.date)+' · <a href="'+esc(d.official_link)+'">official record</a> ['+
+        esc(d.status_tier)+']</p>';
     } else {
       out.innerHTML = '<p>No verbatim match found. Closest passages:</p>' +
-        d.candidates.map(c=>'<blockquote>'+c.text+'<br><small>'+c.speaker+', '+
-          c.date+' · <a href="'+c.official_link+'">source</a></small></blockquote>').join('');
+        d.candidates.map(c=>'<blockquote>'+esc(c.text)+'<br><small>'+esc(c.speaker)+', '+
+          esc(c.date)+' · <a href="'+esc(c.official_link)+'">source</a></small></blockquote>').join('');
     }
   }
   </script>

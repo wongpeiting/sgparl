@@ -31,7 +31,10 @@ def create_app(retriever, answerer, indexed_through: str,
         client_ip = request.client.host if request.client else "unknown"
         if not limiter.allow(client_ip):
             return JSONResponse({"status": "rate_limited"}, status_code=429)
-        candidates = retriever.search(question, top_n=TOP_N)
+        try:
+            candidates = retriever.search(question, top_n=TOP_N)
+        except Exception:
+            return JSONResponse({"status": "refusal", "candidates": []})
         if not candidates:
             return JSONResponse({"status": "refusal", "candidates": []})
         try:

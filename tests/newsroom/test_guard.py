@@ -36,3 +36,11 @@ def test_verify_rejects_paraphrase():
 
 def test_verify_rejects_unknown_speech_id():
     assert guard.verify("strengthen ElderShield", "sX", [_cand()]) is None
+
+
+def test_verify_returns_exact_original_span_not_model_string():
+    cands = [_cand(text="We will strengthen ElderShield for seniors.")]
+    vq = guard.verify("we will  STRENGTHEN eldershield", "s1", cands)
+    assert vq is not None
+    assert vq.quote == "We will strengthen ElderShield"
+    assert vq.quote in cands[0].text

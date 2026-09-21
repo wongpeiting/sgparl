@@ -59,6 +59,19 @@ def test_ask_rejects_paraphrase_and_returns_candidates():
     assert body["candidates"][0]["speaker"] == "Ong Ye Kung"
 
 
+class RaisingRetriever:
+    def search(self, query, top_n=6):
+        raise RuntimeError("retrieval outage")
+
+
+def test_ask_returns_refusal_not_500_when_retrieval_fails():
+    app = create_app(RaisingRetriever(), FakeAnswerer({"refusal": True}),
+                     indexed_through="2024-05-07")
+    r = TestClient(app).post("/ask", data={"question": "ElderShield?"})
+    assert r.status_code == 200
+    assert r.json()["status"] == "refusal"
+
+
 def test_ask_with_no_candidates_refuses():
     app = create_app(FakeRetriever([]), FakeAnswerer({"refusal": True}),
                      indexed_through="2024-05-07")

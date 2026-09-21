@@ -36,7 +36,8 @@ class Retriever:
         idx_provider = schema.get_meta(self.conn, "embed_provider")
         idx_dim = schema.get_meta(self.conn, "embed_dim")
         if idx_provider is not None and (
-            idx_provider != embedder.provider or int(idx_dim) != embedder.dim
+            idx_provider != embedder.provider
+            or (idx_dim is not None and int(idx_dim) != embedder.dim)
         ):
             raise ValueError(
                 f"index built with {idx_provider}/{idx_dim} but serving with "
@@ -54,12 +55,15 @@ class Retriever:
         return [r[0] for r in rows]
 
     def _vector_ids(self, query: str, limit: int) -> list[str]:
-        vec = self.embedder.embed([query])[0]
-        rows = self.conn.execute(
-            "SELECT speech_id FROM passages_vec "
-            "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-            (serialize(vec), limit),
-        ).fetchall()
+        try:
+            vec = self.embedder.embed([query])[0]
+            rows = self.conn.execute(
+                "SELECT speech_id FROM passages_vec "
+                "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                (serialize(vec), limit),
+            ).fetchall()
+        except Exception:
+            return []
         return [r[0] for r in rows]
 
     def _hydrate(self, sid: str) -> Candidate:

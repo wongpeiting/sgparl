@@ -55,6 +55,17 @@ def test_respects_top_n(tmp_path):
     assert len(got) == 1
 
 
+def test_vector_search_failure_falls_back_to_keyword_only(tmp_path):
+    class BrokenEmbedder(WordCountEmbedder):
+        def embed(self, texts):
+            raise RuntimeError("embeddings outage")
+
+    r = Retriever(_build(tmp_path), WordCountEmbedder(api_key="x"))
+    r.embedder = BrokenEmbedder(api_key="x")
+    got = r.search("ElderShield")
+    assert any(c.speech_id == "s1" for c in got)
+
+
 def test_rejects_provider_mismatch(tmp_path):
     import pytest
     db = _build(tmp_path)                      # built with WordCountEmbedder (base/768)
