@@ -1,3 +1,4 @@
+import threading
 from dataclasses import dataclass
 
 from newsroom import schema
@@ -31,6 +32,7 @@ class Retriever:
     def __init__(self, db_path: str, embedder: Embedder):
         self.conn = schema.connect(db_path)
         self.embedder = embedder
+        self._lock = threading.Lock()
         idx_provider = schema.get_meta(self.conn, "embed_provider")
         idx_dim = schema.get_meta(self.conn, "embed_dim")
         if idx_provider is not None and (
@@ -67,8 +69,9 @@ class Retriever:
         return Candidate(*[c if c is not None else "" for c in row])
 
     def search(self, query: str, top_n: int = 6) -> list[Candidate]:
-        ordered: list[str] = []
-        for sid in self._keyword_ids(query, top_n) + self._vector_ids(query, top_n):
-            if sid not in ordered:
-                ordered.append(sid)
-        return [self._hydrate(sid) for sid in ordered[:top_n]]
+        with self._lock:
+            ordered: list[str] = []
+            for sid in self._keyword_ids(query, top_n) + self._vector_ids(query, top_n):
+                if sid not in ordered:
+                    ordered.append(sid)
+            return [self._hydrate(sid) for sid in ordered[:top_n]]

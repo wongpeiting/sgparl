@@ -1,7 +1,5 @@
 import os
-import sqlite3
 
-import pytest
 from fastapi.testclient import TestClient
 
 from newsroom import schema, indexer
@@ -12,29 +10,6 @@ from newsroom.app import create_app
 from newsroom.guard import normalize
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "golden_speeches.csv")
-
-
-@pytest.fixture(autouse=True)
-def _allow_cross_thread_sqlite(monkeypatch):
-    # FastAPI dispatches sync path operations (newsroom/app.py's `def ask`)
-    # to a worker thread via anyio's threadpool, but newsroom.schema.connect
-    # opens the sqlite3 connection up front in the caller's thread. sqlite3
-    # connections default to check_same_thread=True, so the real Retriever
-    # would raise "SQLite objects created in a thread can only be used in
-    # that same thread" on every request driven through TestClient (or any
-    # real ASGI server, since this dispatch is not TestClient-specific).
-    # This is a pre-existing cross-thread limitation in the production
-    # wiring, not something this golden test should paper over by faking
-    # the retriever — so we relax the same-thread check for the duration of
-    # this test only, at the stdlib boundary, leaving newsroom/schema.py
-    # untouched. See task-9-report.md for a writeup of this as a concern.
-    orig_connect = sqlite3.connect
-
-    def _connect(*args, **kwargs):
-        kwargs.setdefault("check_same_thread", False)
-        return orig_connect(*args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", _connect)
 
 
 class ConstEmbedder(Embedder):

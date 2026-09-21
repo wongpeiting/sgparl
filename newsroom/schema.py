@@ -11,7 +11,11 @@ PASSAGE_COLUMNS = [
 
 
 def connect(db_path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    # check_same_thread=False: FastAPI dispatches sync endpoints on a worker
+    # threadpool, so the connection opened at startup is used from other
+    # threads. Callers that share one connection across threads must serialise
+    # access themselves (the Retriever holds a lock for this reason).
+    conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.enable_load_extension(True)
     sqlite_vec.load(conn)
     conn.enable_load_extension(False)
