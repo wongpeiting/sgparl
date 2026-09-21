@@ -59,3 +59,20 @@ def test_build_index_populates_fts(tmp_path):
         "SELECT speech_id FROM passages_fts WHERE passages_fts MATCH 'ElderShield'"
     ).fetchone()
     assert hit[0] == "s1"
+
+
+def test_build_index_is_idempotent_on_rerun(tmp_path):
+    csv_path = str(tmp_path / "speeches.csv")
+    db_path = str(tmp_path / "idx.db")
+    _write_csv(csv_path, [
+        {"date": "2024-05-07", "speech_id": "s1", "member_name": "Ong Ye Kung",
+         "text": "We will strengthen ElderShield.", "is_noise": "False"},
+    ])
+    indexer.build_index(csv_path, db_path, FakeEmbedder(api_key="x"))
+    indexer.build_index(csv_path, db_path, FakeEmbedder(api_key="x"))  # rebuild
+    conn = schema.connect(db_path)
+    assert conn.execute("SELECT COUNT(*) FROM passages").fetchone()[0] == 1
+    fts_hits = conn.execute(
+        "SELECT speech_id FROM passages_fts WHERE passages_fts MATCH 'ElderShield'"
+    ).fetchall()
+    assert fts_hits == [("s1",)]

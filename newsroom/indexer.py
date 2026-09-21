@@ -32,12 +32,20 @@ def build_index(csv_path: str, db_path: str, embedder: Embedder) -> int:
              r.get("party") or None, r.get("gender") or None, link,
              "hansard", "official"),
         )
+        # FTS5 has no primary key to REPLACE on, so delete any prior row for
+        # this speech_id first — keeps a rebuild idempotent, matching the
+        # INSERT OR REPLACE on passages/passages_vec.
+        conn.execute("DELETE FROM passages_fts WHERE speech_id = ?", (sid,))
         conn.execute(
             "INSERT INTO passages_fts (speech_id, text, speaker) VALUES (?,?,?)",
             (sid, r["text"], r.get("member_name") or ""),
         )
+        # sqlite-vec's vec0 virtual table does not honor "OR REPLACE" conflict
+        # resolution on its primary key (raises UNIQUE constraint failed even
+        # with OR REPLACE) — delete-then-insert for the same idempotency.
+        conn.execute("DELETE FROM passages_vec WHERE speech_id = ?", (sid,))
         conn.execute(
-            "INSERT OR REPLACE INTO passages_vec (speech_id, embedding) VALUES (?,?)",
+            "INSERT INTO passages_vec (speech_id, embedding) VALUES (?,?)",
             (sid, serialize(vec)),
         )
         if date > max_date:
