@@ -19,7 +19,7 @@
 - **Fabrication rule (spec-locked):** a quote is shown only if it is an exact substring (after whitespace/smart-quote normalisation) of the candidate named by its `speech_id`. Attribution (speaker/date/party/link) always comes from the stored row, never from the model. Any failure path shows raw candidates or refuses — never an unverified quote.
 - **Dual model providers (Gemini or OpenAI), selected by config:**
   - **Generation** (Answerer): `gemini` → `gemini-3.8-flash`; `openai` → `gpt-5.6-luna`. Provider chosen via `NEWSROOM_LLM_PROVIDER` (default `gemini`); the exact model ID is overridable via `NEWSROOM_LLM_MODEL`. Independent of the index. **Model IDs verified 2026-09-21 and deprecate fast** (`gemini-2.5-flash` retires 2026-10-16; `gpt-4o-mini` already superseded) — the env override exists so a stale default is a config fix, not a code change; re-confirm current IDs at deploy.
-  - **Embeddings** (Embedder): `gemini` → `text-embedding-004` (dim **768**); `openai` → `text-embedding-3-small` (dim **1536**). Chosen via `NEWSROOM_EMBED_PROVIDER` (default `gemini`). **Fixed per index**: the provider that built the index must embed the query. The vector dimension is provider-derived, stored in the index `meta` (`embed_provider`, `embed_dim`), and validated at serve time — a mismatch fails fast.
+  - **Embeddings** (Embedder): `gemini` → `gemini-embedding-001` pinned to dim **768** via `output_dimensionality` (its default is 3072; `text-embedding-004` is retired/404 as of 2026-09-21); `openai` → `text-embedding-3-small` (dim **1536**). Chosen via `NEWSROOM_EMBED_PROVIDER` (default `gemini`). **Fixed per index**: the provider that built the index must embed the query. The vector dimension is provider-derived, stored in the index `meta` (`embed_provider`, `embed_dim`), and validated at serve time — a mismatch fails fast.
   - The fabrication guard and all orchestration are provider-agnostic: every provider's output passes through the identical deterministic guard.
 - **Config / env vars:** `NEWSROOM_LLM_PROVIDER`, `NEWSROOM_EMBED_PROVIDER` (`gemini`|`openai`); optional `NEWSROOM_LLM_MODEL` (override the generation model ID); `GEMINI_API_KEY` and/or `OPENAI_API_KEY` for whichever providers are in use; `NEWSROOM_DB` (index path).
 - **Git:** never add a `Co-Authored-By` / co-author trailer to any commit (user global rule). Work on branch `hansard-newsroom-tool`.
@@ -254,7 +254,7 @@ git commit -m "feat(newsroom): derive official sprs3 sitting link from date"
 - Consumes: `schema.EMBED_DIM`.
 - Produces:
   - `class Embedder` (base) with class attrs `provider` (str), `model` (str|None), `dim` (int, defaults `EMBED_DIM`); `embed(texts) -> list[list[float]]` validates each vector against `self.dim`; the real network call is isolated in `_embed_raw` so tests subclass it.
-  - `class GeminiEmbedder(Embedder)` — `provider="gemini"`, `model="text-embedding-004"`, `dim=768`; `_embed_raw` uses `google-genai`.
+  - `class GeminiEmbedder(Embedder)` — `provider="gemini"`, `model="gemini-embedding-001"` (pinned to 768), `dim=768`; `_embed_raw` uses `google-genai`.
   - `class OpenAIEmbedder(Embedder)` — `provider="openai"`, `model="text-embedding-3-small"`, `dim=1536`; `_embed_raw` uses the `openai` SDK.
   - `make_embedder(provider: str, api_key: str) -> Embedder` — factory; raises `ValueError` on unknown provider.
   - `serialize(vec: list[float]) -> bytes` — float32 blob for `sqlite-vec` (delegates to `sqlite_vec.serialize_float32`).
@@ -352,7 +352,7 @@ class Embedder:
 
 class GeminiEmbedder(Embedder):
     provider = "gemini"
-    model = "text-embedding-004"
+    model = "gemini-embedding-001"   # verified 2026-09-21; text-embedding-004 retired
     dim = 768
 
     def _client_lazy(self):

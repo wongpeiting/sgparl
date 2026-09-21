@@ -82,8 +82,9 @@ a thin, swappable interface, selected by configuration at deploy/index time:
   `gemini-2.5-flash` retires 2026-10-16, `gpt-4o-mini` already superseded —
   re-confirm the current ID at deploy.)
 - **Embeddings** (index + query vectors): `gemini` →
-  `text-embedding-004` (768 dims), or `openai` → `text-embedding-3-small`
-  (1536 dims). The embedding provider is fixed **per index**: whatever built the
+  `gemini-embedding-001` pinned to 768 dims (its default is 3072;
+  `text-embedding-004` is retired/404 as of 2026-09-21), or `openai` →
+  `text-embedding-3-small` (1536 dims). The embedding provider is fixed **per index**: whatever built the
   index must also embed the query. The vector dimension is provider-derived and
   stored in the index; the server validates the running embedder matches the
   index at startup and fails fast on mismatch.

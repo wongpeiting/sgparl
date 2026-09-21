@@ -8,6 +8,7 @@ class Embedder:
     provider = "base"
     model = None
     dim = schema.EMBED_DIM
+    batch_size = 100   # provider embed APIs cap texts per request; chunk to it
 
     def __init__(self, api_key: str):
         self.api_key = api_key
@@ -19,17 +20,20 @@ class Embedder:
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        vecs = self._embed_raw(texts)
-        for v in vecs:
-            if len(v) != self.dim:
-                raise ValueError(f"expected dim {self.dim}, got {len(v)}")
+        vecs: list[list[float]] = []
+        for i in range(0, len(texts), self.batch_size):
+            chunk_vecs = self._embed_raw(texts[i:i + self.batch_size])
+            for v in chunk_vecs:
+                if len(v) != self.dim:
+                    raise ValueError(f"expected dim {self.dim}, got {len(v)}")
+            vecs.extend(chunk_vecs)
         return vecs
 
 
 class GeminiEmbedder(Embedder):
     provider = "gemini"
-    model = "text-embedding-004"
-    dim = 768
+    model = "gemini-embedding-001"   # verified 2026-09-21; text-embedding-004 is retired (404)
+    dim = 768                        # gemini-embedding-001 defaults to 3072; pin to 768 below
 
     def _client_lazy(self):
         if self._client is None:
@@ -38,8 +42,10 @@ class GeminiEmbedder(Embedder):
         return self._client
 
     def _embed_raw(self, texts):
+        from google.genai import types
         resp = self._client_lazy().models.embed_content(
-            model=self.model, contents=texts)
+            model=self.model, contents=texts,
+            config=types.EmbedContentConfig(output_dimensionality=self.dim))
         return [list(e.values) for e in resp.embeddings]
 
 
