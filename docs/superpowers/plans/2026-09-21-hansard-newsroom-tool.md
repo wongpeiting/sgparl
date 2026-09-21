@@ -4,9 +4,9 @@
 
 **Goal:** Build a stateless web tool that answers a reporter's natural-language question with a verbatim Singapore Parliament quote, a speaker/date/official link, and a code-enforced guarantee the quote is real — or an honest refusal.
 
-**Architecture:** An offline indexer reuses `sgparl` output to build a single SQLite file (passages + FTS5 keyword index + `sqlite-vec` vectors). A FastAPI request path hybrid-searches that file for candidate passages, hands only those candidates to Gemini (server-side) to *select and quote*, then a deterministic guard proves the returned quote is a real substring of a real passage and attaches attribution from stored metadata — otherwise it refuses and shows raw candidates. External services (Gemini generation + embeddings) live behind thin, mockable wrappers so every unit is testable without network.
+**Architecture:** An offline indexer reuses `sgparl` output to build a single SQLite file (passages + FTS5 keyword index + `sqlite-vec` vectors). A FastAPI request path hybrid-searches that file for candidate passages, hands only those candidates to the configured LLM (Gemini or OpenAI, server-side) to *select and quote*, then a deterministic guard proves the returned quote is a real substring of a real passage and attaches attribution from stored metadata — otherwise it refuses and shows raw candidates. Both model-touching units (generation + embeddings) sit behind thin, provider-swappable, mockable wrappers so every unit is testable without network and neither vendor is load-bearing.
 
-**Tech Stack:** Python 3.13, FastAPI + uvicorn, SQLite (FTS5 built in) + `sqlite-vec`, `google-genai` SDK (Gemini generation + embeddings), pytest. Deploys as a container on Google Cloud Run; index rebuilt/published by the existing fortnightly GitHub Action.
+**Tech Stack:** Python 3.13, FastAPI + uvicorn, SQLite (FTS5 built in) + `sqlite-vec`, dual LLM providers via `google-genai` and `openai` SDKs (generation + embeddings, config-selected), pytest. Deploys as a container on Google Cloud Run; index rebuilt/published by the existing fortnightly GitHub Action.
 
 **Spec:** `docs/superpowers/specs/2026-09-21-hansard-newsroom-tool-design.md`
 
@@ -17,9 +17,13 @@
 - **`speeches.csv` columns (exact, verbatim from `data/hansard/speeches.csv`):** `date, speech_id, topic_id, speech_order, member_name_original, member_name, text, num_words, num_characters, num_sentences, num_syllables, party, gender, is_appointment, is_chairing, is_noise`.
 - **Passage schema fields (spec-locked):** every indexed passage row has `speech_id, text, speaker, date, party, gender, official_link, source, status`. In v1 `source` is always `"hansard"` and `status` is always `"official"` — but both columns exist from the first build.
 - **Fabrication rule (spec-locked):** a quote is shown only if it is an exact substring (after whitespace/smart-quote normalisation) of the candidate named by its `speech_id`. Attribution (speaker/date/party/link) always comes from the stored row, never from the model. Any failure path shows raw candidates or refuses — never an unverified quote.
-- **Embedding model:** `text-embedding-004` (Gemini). **Generation model:** `gemini-2.5-flash`. Vector dimension: `768` (text-embedding-004 default).
+- **Dual model providers (Gemini or OpenAI), selected by config:**
+  - **Generation** (Answerer): `gemini` → `gemini-3.8-flash`; `openai` → `gpt-5.6-luna`. Provider chosen via `NEWSROOM_LLM_PROVIDER` (default `gemini`); the exact model ID is overridable via `NEWSROOM_LLM_MODEL`. Independent of the index. **Model IDs verified 2026-09-21 and deprecate fast** (`gemini-2.5-flash` retires 2026-10-16; `gpt-4o-mini` already superseded) — the env override exists so a stale default is a config fix, not a code change; re-confirm current IDs at deploy.
+  - **Embeddings** (Embedder): `gemini` → `text-embedding-004` (dim **768**); `openai` → `text-embedding-3-small` (dim **1536**). Chosen via `NEWSROOM_EMBED_PROVIDER` (default `gemini`). **Fixed per index**: the provider that built the index must embed the query. The vector dimension is provider-derived, stored in the index `meta` (`embed_provider`, `embed_dim`), and validated at serve time — a mismatch fails fast.
+  - The fabrication guard and all orchestration are provider-agnostic: every provider's output passes through the identical deterministic guard.
+- **Config / env vars:** `NEWSROOM_LLM_PROVIDER`, `NEWSROOM_EMBED_PROVIDER` (`gemini`|`openai`); optional `NEWSROOM_LLM_MODEL` (override the generation model ID); `GEMINI_API_KEY` and/or `OPENAI_API_KEY` for whichever providers are in use; `NEWSROOM_DB` (index path).
 - **Git:** never add a `Co-Authored-By` / co-author trailer to any commit (user global rule). Work on branch `hansard-newsroom-tool`.
-- **Dependencies to add** to `requirements.txt`: `fastapi>=0.115`, `uvicorn>=0.30`, `google-genai>=0.3`, `sqlite-vec>=0.1`, `httpx>=0.27` (FastAPI TestClient). `pytest` is already present.
+- **Dependencies to add** to `requirements.txt`: `fastapi>=0.115`, `uvicorn>=0.30`, `google-genai>=0.3`, `openai>=1.0`, `sqlite-vec>=0.1`, `httpx>=0.27` (FastAPI TestClient). `pytest` is already present.
 
 ---
 
@@ -34,9 +38,9 @@
 - Consumes: nothing.
 - Produces:
   - `PASSAGE_COLUMNS: list[str]` — the ordered passage field names.
-  - `EMBED_DIM = 768`.
+  - `EMBED_DIM = 768` — the default (Gemini) dimension; the actual dim is provider-derived and passed to `create_schema`.
   - `connect(db_path: str) -> sqlite3.Connection` — opens a connection with `sqlite-vec` loaded.
-  - `create_schema(conn: sqlite3.Connection) -> None` — creates `passages` (plain table), `passages_fts` (FTS5), `passages_vec` (vec0, 768-dim), and a `meta` key/value table.
+  - `create_schema(conn: sqlite3.Connection, embed_dim: int = EMBED_DIM) -> None` — creates `passages` (plain table), `passages_fts` (FTS5), `passages_vec` (vec0, `embed_dim`-dim), and a `meta` key/value table. The dim is a parameter so an OpenAI (1536) index builds correctly.
   - `set_meta(conn, key, value) / get_meta(conn, key)` — string key/value (used for `indexed_through` date).
 
 - [ ] **Step 1: Add dependencies**
@@ -46,6 +50,7 @@ Append to `requirements.txt`:
 fastapi>=0.115
 uvicorn>=0.30
 google-genai>=0.3
+openai>=1.0
 sqlite-vec>=0.1
 httpx>=0.27
 ```
@@ -120,7 +125,7 @@ def connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def create_schema(conn: sqlite3.Connection) -> None:
+def create_schema(conn: sqlite3.Connection, embed_dim: int = EMBED_DIM) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS passages (
             speech_id     TEXT PRIMARY KEY,
@@ -140,7 +145,7 @@ def create_schema(conn: sqlite3.Connection) -> None:
     """)
     conn.execute(f"""
         CREATE VIRTUAL TABLE IF NOT EXISTS passages_vec
-        USING vec0(speech_id TEXT PRIMARY KEY, embedding float[{EMBED_DIM}])
+        USING vec0(speech_id TEXT PRIMARY KEY, embedding float[{embed_dim}])
     """)
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.commit()
@@ -244,21 +249,30 @@ git commit -m "feat(newsroom): derive official sprs3 sitting link from date"
 **Interfaces:**
 - Consumes: `schema.EMBED_DIM`.
 - Produces:
-  - `class Embedder` with `embed(texts: list[str]) -> list[list[float]]` — returns one `EMBED_DIM`-length vector per input. Wraps `google-genai`; the real network call is isolated in `_embed_raw` so tests subclass/monkeypatch it.
+  - `class Embedder` (base) with class attrs `provider` (str), `model` (str|None), `dim` (int, defaults `EMBED_DIM`); `embed(texts) -> list[list[float]]` validates each vector against `self.dim`; the real network call is isolated in `_embed_raw` so tests subclass it.
+  - `class GeminiEmbedder(Embedder)` — `provider="gemini"`, `model="text-embedding-004"`, `dim=768`; `_embed_raw` uses `google-genai`.
+  - `class OpenAIEmbedder(Embedder)` — `provider="openai"`, `model="text-embedding-3-small"`, `dim=1536`; `_embed_raw` uses the `openai` SDK.
+  - `make_embedder(provider: str, api_key: str) -> Embedder` — factory; raises `ValueError` on unknown provider.
   - `serialize(vec: list[float]) -> bytes` — float32 blob for `sqlite-vec` (delegates to `sqlite_vec.serialize_float32`).
 
 - [ ] **Step 1: Write the failing test**
 
 `tests/newsroom/test_embeddings.py`:
 ```python
-from newsroom.embeddings import Embedder, serialize
+import pytest
+
+from newsroom.embeddings import (Embedder, GeminiEmbedder, OpenAIEmbedder,
+                                 make_embedder, serialize)
 from newsroom import schema
 
 
 class FakeEmbedder(Embedder):
+    provider = "fake"
+    dim = schema.EMBED_DIM
+
     def _embed_raw(self, texts):
-        # deterministic stand-in: vector length must match EMBED_DIM
-        return [[float(len(t))] * schema.EMBED_DIM for t in texts]
+        # deterministic stand-in: vector length must match self.dim
+        return [[float(len(t))] * self.dim for t in texts]
 
 
 def test_embed_returns_one_vector_per_text():
@@ -266,6 +280,27 @@ def test_embed_returns_one_vector_per_text():
     out = emb.embed(["hi", "there"])
     assert len(out) == 2
     assert all(len(v) == schema.EMBED_DIM for v in out)
+
+
+def test_embed_rejects_wrong_dimension():
+    class BadEmbedder(Embedder):
+        dim = 4
+        def _embed_raw(self, texts):
+            return [[0.0, 0.0]]          # length 2 != dim 4
+    with pytest.raises(ValueError):
+        BadEmbedder(api_key="x").embed(["hi"])
+
+
+def test_provider_dims():
+    assert GeminiEmbedder(api_key="x").dim == 768
+    assert OpenAIEmbedder(api_key="x").dim == 1536
+
+
+def test_make_embedder_selects_provider():
+    assert isinstance(make_embedder("gemini", "x"), GeminiEmbedder)
+    assert isinstance(make_embedder("openai", "x"), OpenAIEmbedder)
+    with pytest.raises(ValueError):
+        make_embedder("nope", "x")
 
 
 def test_serialize_returns_bytes():
@@ -287,14 +322,34 @@ import sqlite_vec
 
 from newsroom import schema
 
-EMBED_MODEL = "text-embedding-004"
-
 
 class Embedder:
-    def __init__(self, api_key: str, model: str = EMBED_MODEL):
+    """Base class. Subclasses set provider/model/dim and implement _embed_raw."""
+    provider = "base"
+    model = None
+    dim = schema.EMBED_DIM
+
+    def __init__(self, api_key: str):
         self.api_key = api_key
-        self.model = model
         self._client = None
+
+    def _embed_raw(self, texts: list[str]) -> list[list[float]]:
+        raise NotImplementedError
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        vecs = self._embed_raw(texts)
+        for v in vecs:
+            if len(v) != self.dim:
+                raise ValueError(f"expected dim {self.dim}, got {len(v)}")
+        return vecs
+
+
+class GeminiEmbedder(Embedder):
+    provider = "gemini"
+    model = "text-embedding-004"
+    dim = 768
 
     def _client_lazy(self):
         if self._client is None:
@@ -302,20 +357,35 @@ class Embedder:
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
-    def _embed_raw(self, texts: list[str]) -> list[list[float]]:
-        """Isolated network call. Overridden in tests."""
-        client = self._client_lazy()
-        resp = client.models.embed_content(model=self.model, contents=texts)
+    def _embed_raw(self, texts):
+        resp = self._client_lazy().models.embed_content(
+            model=self.model, contents=texts)
         return [list(e.values) for e in resp.embeddings]
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
-        if not texts:
-            return []
-        vecs = self._embed_raw(texts)
-        for v in vecs:
-            if len(v) != schema.EMBED_DIM:
-                raise ValueError(f"expected dim {schema.EMBED_DIM}, got {len(v)}")
-        return vecs
+
+class OpenAIEmbedder(Embedder):
+    provider = "openai"
+    model = "text-embedding-3-small"
+    dim = 1536
+
+    def _client_lazy(self):
+        if self._client is None:
+            from openai import OpenAI
+            self._client = OpenAI(api_key=self.api_key)
+        return self._client
+
+    def _embed_raw(self, texts):
+        resp = self._client_lazy().embeddings.create(
+            model=self.model, input=texts)
+        return [d.embedding for d in resp.data]
+
+
+def make_embedder(provider: str, api_key: str) -> Embedder:
+    if provider == "gemini":
+        return GeminiEmbedder(api_key)
+    if provider == "openai":
+        return OpenAIEmbedder(api_key)
+    raise ValueError(f"unknown embed provider: {provider}")
 
 
 def serialize(vec: list[float]) -> bytes:
@@ -325,7 +395,7 @@ def serialize(vec: list[float]) -> bytes:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/newsroom/test_embeddings.py -v`
-Expected: PASS (2 tests).
+Expected: PASS (5 tests).
 
 - [ ] **Step 5: Commit**
 
@@ -344,7 +414,7 @@ git commit -m "feat(newsroom): mockable Gemini embeddings client"
 
 **Interfaces:**
 - Consumes: `schema.connect/create_schema/set_meta`, `links.official_link`, `embeddings.Embedder/serialize`.
-- Produces: `build_index(csv_path: str, db_path: str, embedder: Embedder) -> int` — reads a `sgparl` speeches CSV, filters out noise rows (`is_noise == True`), writes one `passages` row per remaining speech (with `source="hansard"`, `status="official"`, derived `official_link`, `speaker` from `member_name`), populates `passages_fts` and `passages_vec`, sets `meta['indexed_through']` to the max date, and returns the row count.
+- Produces: `build_index(csv_path: str, db_path: str, embedder: Embedder) -> int` — reads a `sgparl` speeches CSV, filters out noise rows (`is_noise == True`), creates the schema at `embedder.dim`, writes one `passages` row per remaining speech (with `source="hansard"`, `status="official"`, derived `official_link`, `speaker` from `member_name`), populates `passages_fts` and `passages_vec`, sets `meta['indexed_through']` to the max date and `meta['embed_provider']`/`meta['embed_dim']` from the embedder, and returns the row count.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -438,7 +508,7 @@ def build_index(csv_path: str, db_path: str, embedder: Embedder) -> int:
         rows = [r for r in _csv.DictReader(f) if not _is_true(r.get("is_noise"))]
 
     conn = schema.connect(db_path)
-    schema.create_schema(conn)
+    schema.create_schema(conn, embedder.dim)
 
     texts = [r["text"] for r in rows]
     vectors = embedder.embed(texts)
@@ -469,6 +539,8 @@ def build_index(csv_path: str, db_path: str, embedder: Embedder) -> int:
 
     if max_date:
         schema.set_meta(conn, "indexed_through", max_date)
+    schema.set_meta(conn, "embed_provider", embedder.provider)
+    schema.set_meta(conn, "embed_dim", str(embedder.dim))
     conn.commit()
     return len(rows)
 
@@ -477,13 +549,16 @@ if __name__ == "__main__":
     import argparse
     import os
 
+    from newsroom.embeddings import make_embedder
+
     p = argparse.ArgumentParser(description="Build the newsroom Hansard index.")
     p.add_argument("--csv", default="data/hansard/speeches.csv")
     p.add_argument("--db", default="newsroom_index.db")
     args = p.parse_args()
-    key = os.environ["GEMINI_API_KEY"]
-    count = build_index(args.csv, args.db, Embedder(api_key=key))
-    print(f"Indexed {count} passages into {args.db}")
+    provider = os.environ.get("NEWSROOM_EMBED_PROVIDER", "gemini")
+    key = os.environ["OPENAI_API_KEY" if provider == "openai" else "GEMINI_API_KEY"]
+    count = build_index(args.csv, args.db, make_embedder(provider, key))
+    print(f"Indexed {count} passages into {args.db} (embed provider: {provider})")
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
@@ -510,7 +585,7 @@ git commit -m "feat(newsroom): build SQLite index from sgparl speeches CSV"
 - Consumes: `schema.connect`, `embeddings.Embedder/serialize`.
 - Produces:
   - `@dataclass Candidate` with fields `speech_id, text, speaker, date, party, gender, official_link, source, status`.
-  - `class Retriever(db_path: str, embedder: Embedder)` with `search(query: str, top_n: int = 6) -> list[Candidate]` — runs an FTS5 keyword search and a `sqlite-vec` vector search (query embedded once), merges by `speech_id` (union), ranks keyword hits first then vector-only hits, and returns up to `top_n` hydrated `Candidate`s.
+  - `class Retriever(db_path: str, embedder: Embedder)` — on init, reads `meta['embed_provider']`/`meta['embed_dim']` and raises `ValueError` if they don't match `embedder.provider`/`embedder.dim` (fail fast on a provider/dimension mismatch between index and serve). `search(query: str, top_n: int = 6) -> list[Candidate]` runs an FTS5 keyword search and a `sqlite-vec` vector search (query embedded once), merges by `speech_id` (union), ranks keyword hits first then vector-only hits, and returns up to `top_n` hydrated `Candidate`s.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -571,6 +646,17 @@ def test_respects_top_n(tmp_path):
     r = Retriever(_build(tmp_path), WordCountEmbedder(api_key="x"))
     got = r.search("ElderShield flat", top_n=1)
     assert len(got) == 1
+
+
+def test_rejects_provider_mismatch(tmp_path):
+    import pytest
+    db = _build(tmp_path)                      # built with WordCountEmbedder (base/768)
+
+    class OtherEmbedder(WordCountEmbedder):
+        provider = "openai"
+        dim = 1536
+    with pytest.raises(ValueError):
+        Retriever(db, OtherEmbedder(api_key="x"))
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -615,6 +701,14 @@ class Retriever:
     def __init__(self, db_path: str, embedder: Embedder):
         self.conn = schema.connect(db_path)
         self.embedder = embedder
+        idx_provider = schema.get_meta(self.conn, "embed_provider")
+        idx_dim = schema.get_meta(self.conn, "embed_dim")
+        if idx_provider is not None and (
+            idx_provider != embedder.provider or int(idx_dim) != embedder.dim
+        ):
+            raise ValueError(
+                f"index built with {idx_provider}/{idx_dim} but serving with "
+                f"{embedder.provider}/{embedder.dim}")
 
     def _keyword_ids(self, query: str, limit: int) -> list[str]:
         try:
@@ -653,7 +747,7 @@ class Retriever:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/newsroom/test_retriever.py -v`
-Expected: PASS (3 tests).
+Expected: PASS (4 tests).
 
 - [ ] **Step 5: Commit**
 
@@ -799,9 +893,12 @@ git commit -m "feat(newsroom): deterministic fabrication guard"
 **Interfaces:**
 - Consumes: `retriever.Candidate`.
 - Produces:
-  - `build_prompt(question: str, candidates: list[Candidate]) -> str` — the instruction + numbered candidates (each labelled with its `speech_id` and text), telling Gemini to use no outside knowledge, quote verbatim, and return only JSON.
+  - `build_prompt(question: str, candidates: list[Candidate]) -> str` — the instruction + numbered candidates (each labelled with its `speech_id` and text), telling the model to use no outside knowledge, quote verbatim, and return only JSON. Provider-agnostic.
   - `parse_response(raw: str) -> dict` — parses the model's JSON; returns `{"refusal": True}` if it can't be parsed as the expected shape.
-  - `class Answerer(api_key, model="gemini-2.5-flash")` with `answer(question, candidates) -> dict` — returns `{"quote","speech_id","relevance"}` or `{"refusal": True}`. The raw network call is isolated in `_generate_raw(prompt) -> str` (overridden in tests); on malformed JSON it retries once with a stricter suffix, then refuses.
+  - `class Answerer` (base) with class attrs `provider`, `DEFAULT_MODEL`; `__init__(api_key, model=None)` (falls back to `DEFAULT_MODEL`); shared `answer(question, candidates) -> dict` returns `{"quote","speech_id","relevance"}` or `{"refusal": True}`; the raw network call is the abstract `_generate_raw(prompt) -> str` (overridden in tests). On malformed JSON `answer` retries once with a stricter suffix, then refuses.
+  - `class GeminiAnswerer(Answerer)` — `provider="gemini"`, `DEFAULT_MODEL="gemini-3.8-flash"`; `_generate_raw` uses `google-genai` with JSON response mime type.
+  - `class OpenAIAnswerer(Answerer)` — `provider="openai"`, `DEFAULT_MODEL="gpt-5.6-luna"`; `_generate_raw` uses the `openai` chat completions API with `response_format={"type":"json_object"}`.
+  - `make_answerer(provider: str, api_key: str, model: str | None = None) -> Answerer` — factory; raises `ValueError` on unknown provider.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -835,6 +932,16 @@ def test_parse_response_refusal():
 
 def test_parse_response_garbage_becomes_refusal():
     assert answerer.parse_response("not json") == {"refusal": True}
+
+
+def test_make_answerer_selects_provider_and_default_model():
+    g = answerer.make_answerer("gemini", "x")
+    o = answerer.make_answerer("openai", "x")
+    assert isinstance(g, answerer.GeminiAnswerer) and g.model == "gemini-3.8-flash"
+    assert isinstance(o, answerer.OpenAIAnswerer) and o.model == "gpt-5.6-luna"
+    import pytest
+    with pytest.raises(ValueError):
+        answerer.make_answerer("nope", "x")
 
 
 class ValidAnswerer(answerer.Answerer):
@@ -880,8 +987,6 @@ import json
 
 from newsroom.retriever import Candidate
 
-GEN_MODEL = "gemini-2.5-flash"
-
 _INSTRUCTION = (
     "You are a parliamentary records assistant. Answer ONLY using the numbered "
     "passages below. Do not use any outside or prior knowledge. Choose the single "
@@ -914,25 +1019,17 @@ def parse_response(raw: str) -> dict:
 
 
 class Answerer:
-    def __init__(self, api_key: str, model: str = GEN_MODEL):
+    """Base class. Subclasses set provider/DEFAULT_MODEL and implement _generate_raw."""
+    provider = "base"
+    DEFAULT_MODEL = None
+
+    def __init__(self, api_key: str, model: str | None = None):
         self.api_key = api_key
-        self.model = model
+        self.model = model or self.DEFAULT_MODEL
         self._client = None
 
-    def _client_lazy(self):
-        if self._client is None:
-            from google import genai
-            self._client = genai.Client(api_key=self.api_key)
-        return self._client
-
     def _generate_raw(self, prompt: str) -> str:
-        """Isolated network call. Overridden in tests."""
-        client = self._client_lazy()
-        resp = client.models.generate_content(
-            model=self.model, contents=prompt,
-            config={"response_mime_type": "application/json"},
-        )
-        return resp.text
+        raise NotImplementedError
 
     def answer(self, question: str, candidates: list[Candidate]) -> dict:
         if not candidates:
@@ -945,12 +1042,57 @@ class Answerer:
                 prompt + "\n\nReturn ONLY the JSON object, nothing else."))
             return retry
         return out
+
+
+class GeminiAnswerer(Answerer):
+    provider = "gemini"
+    DEFAULT_MODEL = "gemini-3.8-flash"   # verified 2026-09-21; override via NEWSROOM_LLM_MODEL
+
+    def _client_lazy(self):
+        if self._client is None:
+            from google import genai
+            self._client = genai.Client(api_key=self.api_key)
+        return self._client
+
+    def _generate_raw(self, prompt: str) -> str:
+        resp = self._client_lazy().models.generate_content(
+            model=self.model, contents=prompt,
+            config={"response_mime_type": "application/json"},
+        )
+        return resp.text
+
+
+class OpenAIAnswerer(Answerer):
+    provider = "openai"
+    DEFAULT_MODEL = "gpt-5.6-luna"        # verified 2026-09-21; override via NEWSROOM_LLM_MODEL
+
+    def _client_lazy(self):
+        if self._client is None:
+            from openai import OpenAI
+            self._client = OpenAI(api_key=self.api_key)
+        return self._client
+
+    def _generate_raw(self, prompt: str) -> str:
+        resp = self._client_lazy().chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+        return resp.choices[0].message.content
+
+
+def make_answerer(provider: str, api_key: str, model: str | None = None) -> Answerer:
+    if provider == "gemini":
+        return GeminiAnswerer(api_key, model)
+    if provider == "openai":
+        return OpenAIAnswerer(api_key, model)
+    raise ValueError(f"unknown llm provider: {provider}")
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/newsroom/test_answerer.py -v`
-Expected: PASS (6 tests).
+Expected: PASS (7 tests).
 
 Note: `test_answer_retries_once_on_malformed` expects `calls == 2`. Because the first parse refuses, `answer` retries once; the stricter retry returns valid JSON. Confirm the happy-path test's `_generate_raw` returns valid JSON on the first call so `calls` stays 1 there.
 
@@ -1220,20 +1362,25 @@ def create_app(retriever, answerer, indexed_through: str,
     return app
 
 
+def _key_for(provider: str) -> str:
+    return os.environ["OPENAI_API_KEY" if provider == "openai" else "GEMINI_API_KEY"]
+
+
 def build_production_app() -> FastAPI:
     from newsroom import schema
     from newsroom.retriever import Retriever
-    from newsroom.answerer import Answerer
-    from newsroom.embeddings import Embedder
+    from newsroom.answerer import make_answerer
+    from newsroom.embeddings import make_embedder
 
     db_path = os.environ.get("NEWSROOM_DB", "newsroom_index.db")
-    key = os.environ["GEMINI_API_KEY"]
+    llm_provider = os.environ.get("NEWSROOM_LLM_PROVIDER", "gemini")
+    embed_provider = os.environ.get("NEWSROOM_EMBED_PROVIDER", "gemini")
+
+    embedder = make_embedder(embed_provider, _key_for(embed_provider))
+    answerer = make_answerer(llm_provider, _key_for(llm_provider),
+                             os.environ.get("NEWSROOM_LLM_MODEL"))
     indexed_through = schema.get_meta(schema.connect(db_path), "indexed_through") or ""
-    return create_app(
-        Retriever(db_path, Embedder(api_key=key)),
-        Answerer(api_key=key),
-        indexed_through,
-    )
+    return create_app(Retriever(db_path, embedder), answerer, indexed_through)
 ```
 
 - [ ] **Step 4: Run tests to verify they pass**
@@ -1367,7 +1514,7 @@ git commit -m "test(newsroom): golden-set end-to-end regression suite"
 
 **Interfaces:**
 - Consumes: `newsroom.app:build_production_app`, `newsroom.indexer` (`__main__`).
-- Produces: a container image runnable on Cloud Run reading `NEWSROOM_DB` + `GEMINI_API_KEY`; a CI step that regenerates `newsroom_index.db` and uploads it to Cloud Storage.
+- Produces: a container image runnable on Cloud Run reading `NEWSROOM_DB`, the provider env vars (`NEWSROOM_LLM_PROVIDER`/`NEWSROOM_EMBED_PROVIDER`, default `gemini`), optional `NEWSROOM_LLM_MODEL`, and the matching API key(s); a CI step that regenerates `newsroom_index.db` and uploads it to Cloud Storage.
 
 - [ ] **Step 1: Write the Dockerfile**
 
@@ -1393,15 +1540,15 @@ docker build -f newsroom/Dockerfile -t hansard-newsroom .
 ```
 Expected: image builds successfully.
 
-Then verify the indexer runs end-to-end against real data (requires `GEMINI_API_KEY`):
+Then verify the indexer runs end-to-end against real data (default embed provider is `gemini`, so requires `GEMINI_API_KEY`):
 ```bash
 GEMINI_API_KEY=$KEY python -m newsroom.indexer --csv data/hansard/speeches.csv --db /tmp/newsroom_index.db
 ```
-Expected: prints `Indexed <N> passages into /tmp/newsroom_index.db`.
+Expected: prints `Indexed <N> passages into /tmp/newsroom_index.db (embed provider: gemini)`.
 
 - [ ] **Step 3: Write the deployment README**
 
-`newsroom/README.md`: document (a) building the index (`python -m newsroom.indexer`), (b) running locally (`uvicorn newsroom.app:build_production_app --factory`), (c) the two env vars (`GEMINI_API_KEY`, `NEWSROOM_DB`), (d) deploying to Cloud Run with the index mounted from Cloud Storage, and (e) that `source`/`status` exist for a future provisional live-transcript tier.
+`newsroom/README.md`: document (a) building the index (`python -m newsroom.indexer`, honouring `NEWSROOM_EMBED_PROVIDER`), (b) running locally (`uvicorn newsroom.app:build_production_app --factory`), (c) the config env vars (`NEWSROOM_LLM_PROVIDER`, `NEWSROOM_EMBED_PROVIDER`, optional `NEWSROOM_LLM_MODEL`, `GEMINI_API_KEY`/`OPENAI_API_KEY`, `NEWSROOM_DB`), (d) that the embed provider must be the same for indexing and serving (the server fails fast on mismatch), (e) that model IDs deprecate fast — re-confirm and set `NEWSROOM_LLM_MODEL` at deploy, (f) deploying to Cloud Run with the index mounted from Cloud Storage, and (g) that `source`/`status` exist for a future provisional live-transcript tier.
 
 - [ ] **Step 4: Extend the fortnightly Action**
 
@@ -1430,19 +1577,22 @@ git commit -m "chore(newsroom): container, deploy docs, and index-refresh CI ste
 
 **1. Spec coverage:**
 - Quote lookup v1 → Tasks 5–9. ✓
-- Own web tool, Gemini server-side → Tasks 7, 8. ✓
+- Own web tool, LLM server-side → Tasks 7, 8. ✓
 - Indexed corpus from `sgparl`, no live fallback → Task 4. ✓
 - Hybrid FTS5 + semantic → Tasks 1, 5. ✓
 - Fabrication guard (constrained input, structured JSON, substring verify, attribution-from-metadata, fail-closed) → Tasks 6, 7, 8. ✓
 - `source`/`status` in schema from day one → Task 1; carried through Tasks 4, 6, 8. ✓
+- Dual model providers (Gemini/OpenAI) for generation + embeddings, config-selected → Tasks 3 (`make_embedder`), 7 (`make_answerer`), 8 (`build_production_app` env wiring). ✓
+- Provider-aware embedding dimension + index/serve match validation → Tasks 1 (dim param), 4 (writes `embed_provider`/`embed_dim` to meta), 5 (fail-fast mismatch check). ✓
+- Model-ID deprecation resilience (env override `NEWSROOM_LLM_MODEL`) → Global Constraints, Tasks 7–8, 10 README. ✓
 - Rendering contract with status badge → Task 8 template (`status_tier` shown). ✓
 - Error handling (zero candidates, guard reject, API failure, malformed JSON, freshness banner) → Tasks 7, 8. ✓
-- Testing (exhaustive substring, golden set, refusal, attribution, freshness) → Tasks 6, 8, 9. ✓
+- Testing (exhaustive substring, golden set, refusal, attribution, freshness, provider parity/mismatch) → Tasks 3, 5, 6, 7, 8, 9. ✓
 - Cloud Run + fortnightly refresh → Task 10. ✓
 - Rate limit (spec error-handling row) → Task 8 (`RateLimiter`, per-IP, HTTP 429). ✓ (In-memory per-process; a shared store across Cloud Run instances is a noted later concern, not a v1 blocker.)
 
-**2. Placeholder scan:** No "TBD/TODO/handle edge cases" in code steps; all code blocks are concrete. Task 9 fixture and Task 10 workflow require confirming real values (fixture text, workflow filename, secret names) — these are genuine environment facts to verify at execution, not vague instructions, and each says exactly what to confirm.
+**2. Placeholder scan:** No "TBD/TODO/handle edge cases" in code steps; all code blocks are concrete. Task 9 fixture and Task 10 workflow require confirming real values (fixture text, workflow filename, secret names) and the exact current model IDs (see Global Constraints) — these are genuine environment facts to verify at execution, not vague instructions, and each says exactly what to confirm.
 
-**3. Type consistency:** `Candidate` fields identical across Tasks 5–9. `VerifiedQuote` produced in Task 6, consumed in Task 8. `answer()` returns `{"quote","speech_id","relevance"}`|`{"refusal":True}` consistently in Tasks 7–9. `create_app(retriever, answerer, indexed_through, rate_limiter=None)` — Task 9 calls it with three positional args (limiter defaults), consistent with Task 8. `build_index(csv_path, db_path, embedder)` identical in Tasks 4, 5, 9. Embedder `_embed_raw` override contract identical across Tasks 3, 4, 5, 9. ✓
+**3. Type consistency:** `Candidate` fields identical across Tasks 5–9. `VerifiedQuote` produced in Task 6, consumed in Task 8. `answer()` returns `{"quote","speech_id","relevance"}`|`{"refusal":True}` consistently in Tasks 7–9. `Embedder` base (class attrs `provider`/`model`/`dim`, `_embed_raw` override) and `Answerer` base (`provider`/`DEFAULT_MODEL`, `_generate_raw` override) are used identically across Tasks 3–9; `make_embedder(provider, api_key)` and `make_answerer(provider, api_key, model=None)` factories used in Tasks 4, 8. `create_schema(conn, embed_dim=EMBED_DIM)` — Task 1 default, Task 4 passes `embedder.dim`. `create_app(retriever, answerer, indexed_through, rate_limiter=None)` — Task 9 calls it with three positional args (limiter defaults), consistent with Task 8. `build_index(csv_path, db_path, embedder)` identical in Tasks 4, 5, 9. ✓
 
 All spec rows now map to a task; no known gaps remain.

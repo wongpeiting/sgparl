@@ -61,17 +61,47 @@ for v1 and are recorded here only where a v1 decision must leave room for them.
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
 | First job | Quote lookup | Highest-frequency, lowest-risk, forces provenance to be bulletproof; other uses layer on the same spine |
-| Delivery | Own ST-hosted web tool, Gemini API server-side | Only option where the newsroom controls the fabrication guard in code, not the model's behaviour |
+| Delivery | Own ST-hosted web tool, LLM API server-side | Only option where the newsroom controls the fabrication guard in code, not the model's behaviour |
 | Data source | Own indexed corpus via `sgparl` | Exact, stable provenance; clean speaker normalisation; required for semantic search |
 | Live fallback | None in v1 | Simpler to build and trust; freshness gap is small and disclosed |
 | Matching | Hybrid: FTS5 keyword + `sqlite-vec` semantic | Precision from keyword, recall on paraphrase from semantic |
-| Embeddings | Gemini embedding API, batched at index time | Same vendor/tenancy as the newsroom; corpus embedded once per refresh |
-| Hosting | Google Cloud Run | Stays in the approved Google tenancy; managed, scales to zero, minimal ops ownership |
+| Model providers | **Dual: Gemini or OpenAI**, chosen by config for both generation and embeddings | Newsroom defaults to Gemini, but no vendor lock-in — the same guarded tool runs on GPT; see "Model providers" below |
+| Hosting | Google Cloud Run | Managed, scales to zero, minimal ops ownership; Gemini default stays in the approved Google tenancy |
+
+## Model providers (dual-provider)
+
+The tool is **not tied to one LLM vendor.** Both model-touching units sit behind
+a thin, swappable interface, selected by configuration at deploy/index time:
+
+- **Generation** (the Answerer — selects a passage and quotes it): `gemini` →
+  `gemini-3.8-flash`, or `openai` → the current small GPT tier (GPT-5.6 "Luna").
+  The exact model ID is an env override (`NEWSROOM_LLM_MODEL`) so provider
+  deprecations are config, not code. Switchable freely; the choice does **not**
+  touch the index. This is the reporter-facing model, so vendor-independence here
+  is what "we can run on ChatGPT" actually means. (Model IDs verified 2026-09-21;
+  `gemini-2.5-flash` retires 2026-10-16, `gpt-4o-mini` already superseded —
+  re-confirm the current ID at deploy.)
+- **Embeddings** (index + query vectors): `gemini` →
+  `text-embedding-004` (768 dims), or `openai` → `text-embedding-3-small`
+  (1536 dims). The embedding provider is fixed **per index**: whatever built the
+  index must also embed the query. The vector dimension is provider-derived and
+  stored in the index; the server validates the running embedder matches the
+  index at startup and fails fast on mismatch.
+
+Why the fabrication guard is unaffected either way: verification (substring
+check + attribution-from-metadata) is deterministic server-side code that never
+depends on which model produced the candidate selection. Any provider's output
+passes through the same guard.
+
+**Future surfaces (not v1):** because the guard lives on the server behind the
+`/ask` API, a ChatGPT Custom GPT Action or a Gemini Gem can later call that same
+guarded endpoint as a thin client, giving reporters who live in ChatGPT/Gemini a
+native path without weakening the guarantee. Recorded as a layer, not built in v1.
 
 ## Architecture
 
-Five units. The retrieval half never knows Gemini exists; the Gemini half can
-only ever see what retrieval handed it.
+Five units. The retrieval half never knows which LLM is configured; the
+generation half can only ever see what retrieval handed it.
 
 ```
 Reporter ──question──▶  [1] Web UI (search box + results)
@@ -86,7 +116,7 @@ Reporter ──question──▶  [1] Web UI (search box + results)
                              │   returns top-N candidate passages
                              │   (exact text, speaker, date, speech_id, link, source, status)
                              ▼
-                        [4] Answerer  (Gemini API, server-side)
+                        [4] Answerer  (Gemini OR OpenAI API, server-side)
                              │   prompt = question + ONLY the N candidates
                              │   returns {quote, speech_id, relevance} | {refusal:true}
                              │   ── guard: quote MUST be a substring of the cited candidate ──
@@ -109,11 +139,13 @@ Offline, decoupled from the request path:
    topic terms, and date range; orchestrates retrieval → answering → guard;
    returns a rendered result or a refusal.
 3. **Retriever** — hybrid search over the index. Runs FTS5 keyword search and
-   `sqlite-vec` vector search (question embedded once per request via the Gemini
-   embedding API), merges to top-N candidates. Depends only on the SQLite file.
-4. **Answerer** — the server-side Gemini call. Receives the question plus the N
-   candidates and nothing else; instructed to use no outside knowledge and to
-   return structured JSON. Wrapped by the fabrication guard.
+   `sqlite-vec` vector search (question embedded once per request via the
+   configured embedding provider, which must match the index), merges to top-N
+   candidates. Depends only on the SQLite file.
+4. **Answerer** — the server-side LLM call (Gemini or OpenAI, per config).
+   Receives the question plus the N candidates and nothing else; instructed to
+   use no outside knowledge and to return structured JSON. Wrapped by the
+   fabrication guard, which is identical regardless of provider.
 5. **Indexer** — batch job reusing `sgparl`. Scrapes/normalises passages, writes
    the SQLite file with FTS5 and precomputed embeddings, publishes it. Never runs
    in the request path; re-indexing cannot disrupt a live query.
@@ -176,10 +208,10 @@ Every failure ends in "show less, never show wrong."
 
 | Condition | Behaviour |
 |-----------|-----------|
-| Zero candidates retrieved | Refuse: "No matching passages — try rephrasing or widening the dates." Never hand Gemini an empty set. |
+| Zero candidates retrieved | Refuse: "No matching passages — try rephrasing or widening the dates." Never hand the LLM an empty set. |
 | Guard rejects the quote | Treat as refusal; show the raw top candidate passages with links so the reporter can judge. |
-| Gemini API error / timeout | Graceful degrade: show the raw retrieved candidates with links. Retrieval works even when the model is down. |
-| Malformed JSON from Gemini | One stricter retry, then refuse. No guessing on model output. |
+| LLM API error / timeout | Graceful degrade: show the raw retrieved candidates with links. Retrieval works even when the model is down. |
+| Malformed JSON from the LLM | One stricter retry, then refuse. No guessing on model output. |
 | Freshness (no live fallback) | UI always shows "Hansard indexed through [last-refresh date]" so a reporter asking about an un-indexed sitting sees the gap immediately. |
 | Abuse / cost | Simple per-user rate limit (≈300/min, mirroring the reference gateway). |
 
@@ -195,8 +227,11 @@ The guard is largely pure functions — lean on that.
 - **Refusal tests:** questions with no answer in the corpus must refuse, never
   fabricate.
 - **Attribution test:** speaker/date/link must come from stored metadata even
-  when Gemini's `relevance` text names the wrong person.
+  when the LLM's `relevance` text names the wrong person.
 - **Freshness banner test:** UI reflects the actual last-refresh date.
+- **Provider parity:** the same guard/orchestration tests pass with either the
+  Gemini or the OpenAI answerer (both are exercised via mocked provider calls);
+  an embedder/index provider mismatch fails fast with a clear error.
 
 ## Deployment
 
@@ -205,7 +240,10 @@ The guard is largely pure functions — lean on that.
   startup / on refresh signal. The app is stateless.
 - The **existing fortnightly GitHub Action** is extended to re-scrape via
   `sgparl`, rebuild the SQLite file, and publish it to Cloud Storage.
-- Gemini API key held in the Google tenancy the newsroom already uses.
+- Provider selected by config: `NEWSROOM_LLM_PROVIDER` and
+  `NEWSROOM_EMBED_PROVIDER` (`gemini` | `openai`), with `GEMINI_API_KEY` and/or
+  `OPENAI_API_KEY` supplied for whichever providers are in use. Gemini default
+  keeps keys in the Google tenancy the newsroom already uses.
 
 ## Open questions for implementation planning
 
