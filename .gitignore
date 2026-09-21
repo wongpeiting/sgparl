@@ -15,7 +15,9 @@ resource-json/
 resource-budget/
 debug/
 notebooks/
-docs/
+docs/*
+!docs/superpowers/
+!docs/superpowers/**
 .Rhistory
 
 # all tokens
