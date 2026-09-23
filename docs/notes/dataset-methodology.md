@@ -34,7 +34,7 @@ This is the same data the public site serves to any visitor; we request it in th
 **In:** all sitting days Parliament published on the sprs3 portal from Sep 2012 onward — oral answers (OA), written answers (WA/WANA), bills (BI), budget/Committee of Supply (BP), and ministerial/official statements (OS).
 
 **Not in — state this before anyone asks:**
-- **Nothing before 2012.** The pre-2012 record lives on the retired endpoint and is not recoverable through this pipeline. Coverage begins 10 Sep 2012. (See the decision note for why PAIR is not a lawful workaround.)
+- **This snapshot is post-2012**, but pre-2012 is being added. The old per-date endpoint is dead; however Parliament's current sprs3 endpoints also reach the pre-2012 ("sprs2") archive — `searchResult` enumerates the reports and `getHansardTopic` returns each report's full HTML via its `htmlFileName`, with speakers marked as `<!-- Speaker (Role) -->` comments. A pilot recovered 1990s/2000s sittings cleanly (e.g. the 1996 Hotel Properties debate). This is being folded in, through the *same primary source*, not PAIR.
 - **No roll-call attendance.** The sprs3 endpoints do not expose the attendance list, so `attendance.csv` is empty for post-2012 (it exists only for the pre-2012 data, which we do not have here).
 - **No sitting start-times / durations.** The current API does not expose them, so those fields are blank.
 - **Not every utterance is a clean "speech."** Procedural fragments (order read, points of order boilerplate) are flagged as noise (2,293 rows) so analysis can exclude them.
@@ -70,7 +70,7 @@ Re-running the name/role logic without re-scraping is a supported step (`python 
 
 ## 7. Limitations & critique — specific, not boilerplate
 
-- **Time-bounded:** post-2012 only. A story needing a 1990s precedent (e.g. the 1996 Hotel Properties debate) is *out of scope* and must be sourced elsewhere.
+- **Time-bounded (being lifted):** this snapshot is post-2012. Pre-2012 (via the sanctioned sprs3 route above) is being scraped and merged; until then, a 1990s-precedent story must be sourced from the official portal directly. Pre-2012 party/gender labels will be sparse (the member seed is comprehensive only from ~2011).
 - **Party coverage 77%:** aggregate breakdowns by party undercount speakers with no seed entry; report them as "of speeches with a known party," not "of all speeches."
 - **Speaker normalisation is rule-based** and can mis-attribute unusual name forms; it is improvable and re-appliable, but not infallible.
 - **`is_noise` / `is_appointment` are heuristics**, not curated labels — expect a small error rate at the margins.

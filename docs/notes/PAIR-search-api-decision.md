@@ -60,7 +60,7 @@ The tool runs on Hansard we scraped ourselves via our `sgparl` pipeline (post-20
 
 1. **Local `sgparl` corpus is the backbone** (post-2012), on the terms above.
 2. **Link out, don't ingest.** Where a digest touches a statute or a judgment, the tool offers a link for the reporter to open the official source (SSO, eLitigation) in their own browser — no programmatic dependency, no terms conflict.
-3. **Pre-2012 remains a documented limitation.** Parliament retired the old per-date Hansard endpoint (it now returns errors), and PAIR is off-limits for the reasons above. Until a sanctioned route exists, coverage begins post-2012. The honest workaround is Parliament's officially published Hansard volumes or a formal data request.
+3. **Pre-2012 is recoverable via Parliament's OWN endpoints — no PAIR needed.** The old per-date endpoint is dead, but we found that the *same* sprs3 endpoints we already use for post-2012 also reach the pre-2012 ("sprs2") archive: `searchResult` enumerates a pre-2012 sitting's reports, and `getHansardTopic` returns each report's full text when called with the row's `htmlFileName` (the speeches are marked by `<!-- Speaker (Role) -->` HTML comments). A pilot cleanly recovered the 1996 Hotel Properties debate and others. This is being folded into `sgparl` and the tool. It strengthens this decision: **we can reach the full archive through the primary source, so PAIR offers nothing we need.** (The same primary-source / research-purpose footing and permission caveats in §3 apply to the pre-2012 material too.)
 
 ## 4. The clean way to unlock more — if we want it
 
