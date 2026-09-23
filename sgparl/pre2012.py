@@ -154,8 +154,10 @@ def main():
     dates = args.dates or _seed_dates(args.y0, args.y1)
     _ensure_headers()
     done = _done()
-    todo = [d for d in dates if d not in done]
-    print(f"Pre-2012 scrape: {len(dates)} dates, {len(todo)} remaining "
+    # most-recent-first: the newer pre-2012 sittings are likelier relevant, so
+    # they land in the corpus before the 1950s-60s material.
+    todo = sorted([d for d in dates if d not in done], reverse=True)
+    print(f"Pre-2012 scrape (newest first): {len(dates)} dates, {len(todo)} remaining "
           f"({len(done)} already done) -> {OUT_SP}", flush=True)
     for i, date in enumerate(todo):
         try:
