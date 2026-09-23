@@ -18,6 +18,8 @@ notebooks/
 docs/*
 !docs/superpowers/
 !docs/superpowers/**
+!docs/notes/
+!docs/notes/**
 .Rhistory
 
 # all tokens
