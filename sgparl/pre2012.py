@@ -1,328 +1,172 @@
+"""Pre-2012 Hansard scraping via the CURRENT sprs3 endpoints (sanctioned route).
+
+The old ``GET /getHansardReport?sittingDate=`` endpoint is retired (HTTP 500).
+But pre-2012 ("sprs2") reports are reachable through the *same* endpoints this
+project already uses for post-2012:
+
+  * ``POST /search/searchResult``   -- enumerate a sitting date's reports.
+  * ``POST /search/getHansardTopic`` -- return a report's full HTML, when called
+    with the search row's ``htmlFileName`` (NOT its reportId).
+
+In the returned HTML, each speaker is marked by an ``<!-- Name (Role) -->``
+comment immediately followed by ``<b>Name:</b> <speech...>``. We split on those
+comments to recover one row per speech, matching the post-2012 schema.
+
+Outputs ``data/hansard/pre2012_speeches.csv`` and ``pre2012_topics.csv`` (kept
+separate from the post-2012 files so a post-2012 refresh never clobbers them).
+Resumable; polite (reuses api.REQUEST_PAUSE). Run:
+
+    python -m sgparl.pre2012 --from 1955 --to 2011
 """
-Scrape pre-2012 Singapore Parliament data using getHansardReport.
-
-This endpoint returns the full sitting report as raw HTML in htmlFullContent,
-including all topics and the attendance list.
-
-Uses HTML comments (<!-- MP_NAME:Name -->) as primary speaker source (works
-across all decades), with bold tags as fallback for older documents.
-
-Output: data/all/pre2012_v2/
-  speeches.csv, topics.csv, attendance.csv, sittings.csv
-
-Usage:
-    python -m sgparl.pre2012
-"""
-
-import json
+import argparse
+import csv
+import html as htmllib
+import os
 import re
 import time
-import random
 from pathlib import Path
 
 import pandas as pd
-import requests
-from bs4 import BeautifulSoup
 
-from sgparl.utils import (
-    get_mp_name, count_words_and_characters,
-    calc_number_of_sentences, calc_number_of_syllables,
-)
+from sgparl import api
+from sgparl.utils import get_mp_name
 
-BASE_URL = "https://sprs.parl.gov.sg/search"
-OUTPUT_DIR = Path("data/all/pre2012_v2")
-CHECKPOINT = OUTPUT_DIR / ".checkpoint.json"
+DATA = Path(__file__).parent.parent / "data" / "hansard"
+OUT_SP = DATA / "pre2012_speeches.csv"
+OUT_TP = DATA / "pre2012_topics.csv"
 
+SP_COLS = ["date", "speech_id", "topic_id", "speech_order", "member_name_original",
+           "member_name", "text", "num_words", "num_characters", "num_sentences",
+           "num_syllables", "party", "gender", "is_appointment", "is_chairing", "is_noise"]
+TP_COLS = ["topic_id", "date", "topic_order", "title", "section_type"]
 
-def load_checkpoint():
-    if CHECKPOINT.exists():
-        return json.loads(CHECKPOINT.read_text())
-    return {"done": []}
-
-
-def save_checkpoint(state):
-    CHECKPOINT.write_text(json.dumps(state))
+_TYPE = {"oral-answer": "OA", "written-answer": "WA", "written-answer-na": "WANA",
+         "bill": "BI", "bill-intro": "BI", "motion": "MO", "budget": "BP",
+         "president-address": "BP", "presidential-address": "BP"}
+_APPT = re.compile(r"Minister|Prime Minister|Parliamentary Secretary|Mayor", re.I)
+_CHAIR = re.compile(r"Speaker|Chairman", re.I)
 
 
-def fetch_full_report(date_ddmmyyyy):
-    """Fetch the full sitting report for a pre-2012 date."""
-    url = f"{BASE_URL}/getHansardReport/?sittingDate={date_ddmmyyyy}"
-    r = requests.get(url, timeout=60)
-    data = r.json()
-    html = data.get("htmlFullContent", "") or ""
-    return html, data
+def _content(html_file_name):
+    data = api._post_safe("getHansardTopic", {"id": str(html_file_name)})
+    if not data:
+        return ""
+    return data.get("htmlContent") or data.get("htmlFullContent") or data.get("content") or ""
 
 
-def parse_attendance(html):
-    """Extract PRESENT and ABSENT MPs from the full report HTML."""
-    text = BeautifulSoup(html, "html.parser").get_text()
-    records = []
-
-    if "PRESENT" not in text:
-        return records
-
-    present_idx = text.index("PRESENT")
-    absent_idx = text.index("ABSENT") if "ABSENT" in text else len(text)
-
-    present_block = text[present_idx:absent_idx]
-    absent_block = text[absent_idx:absent_idx + 2000] if "ABSENT" in text else ""
-
-    name_pattern = re.compile(
-        r"(?:Mr|Mrs|Ms|Mdm|Dr|Prof|Assoc\.?\s*Prof\.?|Er|BG|RAdm|Madam|Encik|Tun|Maj)\s+"
-        r"([^.(]+?)(?:\s*\()",
-        re.IGNORECASE,
-    )
-
-    for name_match in name_pattern.finditer(present_block):
-        name = name_match.group(1).strip()
-        if name and len(name) > 2 and name != "SPEAKER":
-            records.append({"member_name": get_mp_name("Mr " + name) or name, "is_present": True})
-
-    for name_match in name_pattern.finditer(absent_block):
-        name = name_match.group(1).strip()
-        if name and len(name) > 2 and name != "SPEAKER":
-            records.append({"member_name": get_mp_name("Mr " + name) or name, "is_present": False})
-
-    return records
+def _clean(body):
+    body = re.sub(r"<b>\s*Column:\s*\d+\s*</b>", " ", body, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", body)
+    text = htmllib.unescape(text)
+    text = re.sub(r"Column:\s*\d+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def parse_sitting_metadata(html):
-    """Extract sitting metadata from HTML meta tags."""
-    soup = BeautifulSoup(html[:5000], "html.parser")
-    metas = {m.get("name", ""): m.get("content", "") for m in soup.find_all("meta") if m.get("name")}
-    return {
-        "parliament": int(metas.get("Parl_No", 0)) if metas.get("Parl_No") else None,
-        "session": int(metas.get("Sess_No", 0)) if metas.get("Sess_No") else None,
-        "volume": int(metas.get("Vol_No", 0)) if metas.get("Vol_No") else None,
-    }
-
-
-def parse_topics_and_speeches(html, date):
-    """Parse all topics and speeches from the full report HTML."""
-    blocks = html.split("<html>")
-
-    all_topics = []
-    all_speeches = []
-    topic_order = 0
-
-    for block in blocks:
-        if len(block) < 100:
+def parse_report(html_content, topic_id, date):
+    """Split an sprs2 report HTML into speeches by <!-- Speaker (Role) --> markers."""
+    parts = re.split(r"<!--(.*?)-->", html_content, flags=re.S)
+    speeches, order = [], 0
+    for i in range(1, len(parts) - 1, 2):
+        name_raw = re.sub(r"\s+", " ", parts[i]).strip()
+        if name_raw.lower().startswith(("column", "page")):
             continue
-
-        block_html = "<html>" + block
-        soup = BeautifulSoup(block_html, "html.parser")
-
-        metas = {m.get("name", ""): m.get("content", "") for m in soup.find_all("meta") if m.get("name")}
-        title = metas.get("Title", "")
-        section = metas.get("Sect_Name", "")
-
-        # Skip header/attendance blocks (no Title)
-        if not title and not section:
-            body = soup.find("body")
-            if not body:
-                continue
-            bold_tags = [b.get_text(strip=True) for b in body.find_all("b") if len(b.get_text(strip=True)) > 5]
-            if not bold_tags:
-                continue
-            title = bold_tags[0] if bold_tags else "Unknown"
-
-        topic_order += 1
-        topic_id = f"{date}-T-{topic_order:03d}"
-
-        section_type = ""
-        if section:
-            section_map = {
-                "ORAL ANSWERS TO QUESTIONS": "OA",
-                "WRITTEN ANSWERS TO QUESTIONS": "WA",
-                "BILLS": "BI",
-                "MOTIONS": "MO",
-                "MINISTERIAL STATEMENTS": "MI",
-                "BUDGET": "BU",
-            }
-            for key, val in section_map.items():
-                if key in section.upper():
-                    section_type = val
-                    break
-            if not section_type:
-                section_type = section[:2].upper()
-
-        all_topics.append({
-            "topic_id": topic_id,
-            "date": date,
-            "topic_order": topic_order,
-            "title": title[:200],
-            "section_type": section_type,
+        body = re.sub(r"^\s*(?:&nbsp;|\s)*<b>[^<]{0,120}?:</b>", "", parts[i + 1], count=1, flags=re.I)
+        text = _clean(body)
+        if len(text) < 3:
+            continue
+        m = re.match(r"^(.*?)\s*\((.*?)\)\s*$", name_raw)
+        speaker_raw, role = (m.group(1).strip(), m.group(2).strip()) if m else (name_raw, "")
+        member = get_mp_name(speaker_raw) if speaker_raw else ""
+        order += 1
+        speeches.append({
+            "date": date, "topic_id": topic_id,
+            "speech_id": f"{topic_id}-S-{order:05d}", "speech_order": order,
+            "member_name_original": name_raw, "member_name": member,
+            "text": text, "num_words": len(text.split()), "num_characters": len(text),
+            "num_sentences": "", "num_syllables": "", "party": "", "gender": "",
+            "is_appointment": bool(_APPT.search(role)),
+            "is_chairing": bool(_CHAIR.search(role)),
+            "is_noise": not member,
         })
+    return speeches
 
-        body = soup.find("body")
-        if not body:
+
+def scrape_date(date):
+    """Return (topics, speeches) for one pre-2012 sitting date."""
+    reports, _ = api._search_reports(date)
+    topics, speeches = [], []
+    for order, (_rid, row) in enumerate(sorted(reports.items()), 1):
+        html_file = row.get("htmlFileName")
+        if not html_file:
             continue
+        topic_id = html_file  # traceable to the official report
+        content = _content(html_file)
+        if not content:
+            continue
+        sp = parse_report(content, topic_id, date)
+        if not sp:
+            continue
+        sect = _TYPE.get((row.get("reportType") or "").lower(), "OS")
+        topics.append({"topic_id": topic_id, "date": date, "topic_order": order,
+                       "title": (row.get("title") or "")[:200], "section_type": sect})
+        speeches.extend(sp)
+        time.sleep(api.REQUEST_PAUSE)
+    return topics, speeches
 
-        body_html = str(body)
 
-        # Strategy: use HTML comments as primary speaker source (works all eras),
-        # fall back to bold tags for blocks without comments.
-        # Pre-2005 format: <!-- Speaker Name -->
-        # Post-2005 format: <!-- MP_NAME:Speaker Name -->
-        comment_pattern = re.compile(
-            r'<!--\s*(?:MP_NAME:)?\s*'
-            r'((?:The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary)[^-]{5,120}|'
-            r'(?:Mr|Mrs|Ms|Mdm|Dr|Prof|Er|BG|Madam|Encik|Inche|Tun|Haji|Maj|Assoc)[^-]{3,80}|'
-            r'Mr Speaker))'
-            r'\s*-->'
-        )
-        bold_pattern = re.compile(
-            r"<b>((?:The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary)[^<]{5,80}|"
-            r"(?:Mr|Mrs|Ms|Mdm|Dr|Prof|Er|BG|Madam|Encik|Tun|Haji|Maj|Assoc)\s*\.?\s*"
-            r"[\w\s.'\u2019-]{3,60}(?:\([^)]+\))?))\s*:?\s*</b>",
-            re.IGNORECASE,
-        )
+def _seed_dates(y0, y1):
+    df = pd.read_csv(Path(__file__).parent.parent / "seeds" / "dates.csv")
+    dates = sorted(df.query("Version == 1")["Sitting_Date"].astype(str).tolist())
+    return [d for d in dates if y0 <= int(d[:4]) <= y1]
 
-        # Try comments first; if none found, fall back to bold tags
-        comment_splits = list(comment_pattern.finditer(body_html))
-        bold_splits = list(bold_pattern.finditer(body_html))
-        splits = comment_splits if comment_splits else bold_splits
 
-        for i, match in enumerate(splits):
-            speaker_raw = match.group(1).strip().rstrip(":")
-            if not speaker_raw:
-                continue
-            start = match.end()
-            end = splits[i + 1].start() if i + 1 < len(splits) else len(body_html)
-            segment = body_html[start:end]
+def _done():
+    if OUT_SP.exists():
+        try:
+            return set(pd.read_csv(OUT_SP, usecols=["date"])["date"].astype(str))
+        except Exception:
+            return set()
+    return set()
 
-            segment_text = BeautifulSoup(segment, "html.parser").get_text(" ", strip=True)
-            segment_text = re.sub(r"\s+", " ", segment_text).strip()
-            segment_text = re.sub(r"Column:\s*\d+", "", segment_text).strip()
 
-            if len(segment_text) < 3:
-                continue
+def _ensure_headers():
+    DATA.mkdir(parents=True, exist_ok=True)
+    for path, cols in [(OUT_SP, SP_COLS), (OUT_TP, TP_COLS)]:
+        if not path.exists():
+            with open(path, "w", newline="") as f:
+                csv.writer(f).writerow(cols)
 
-            parsed_name = get_mp_name(speaker_raw)
-            wc = count_words_and_characters(segment_text)
 
-            all_speeches.append({
-                "date": date,
-                "speech_id": f"{topic_id}-S-{i+1:05d}",
-                "topic_id": topic_id,
-                "speech_order": i + 1,
-                "member_name_original": speaker_raw,
-                "member_name": parsed_name,
-                "text": segment_text,
-                "num_words": wc[0],
-                "num_characters": wc[1],
-                "num_sentences": calc_number_of_sentences(segment_text),
-                "num_syllables": calc_number_of_syllables(segment_text),
-                "is_chairing": False,
-                "is_appointment": False,
-                "is_noise": False,
-            })
-
-    return all_topics, all_speeches
+def _append(topics, speeches):
+    with open(OUT_SP, "a", newline="") as f:
+        csv.DictWriter(f, SP_COLS, extrasaction="ignore").writerows(speeches)
+    with open(OUT_TP, "a", newline="") as f:
+        csv.DictWriter(f, TP_COLS, extrasaction="ignore").writerows(topics)
 
 
 def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    ap = argparse.ArgumentParser(description="Scrape pre-2012 Hansard via the sprs3 endpoints.")
+    ap.add_argument("--from", dest="y0", type=int, default=1955)
+    ap.add_argument("--to", dest="y1", type=int, default=2011)
+    ap.add_argument("--dates", nargs="*", help="explicit YYYY-MM-DD dates (overrides range)")
+    args = ap.parse_args()
 
-    dates_df = pd.read_csv(Path("seeds/dates.csv"))
-    pre2012_dates = sorted(
-        dates_df[dates_df["Version"] == 1]["Sitting_Date"].tolist(),
-        reverse=True,
-    )
-    print(f"Pre-2012 sitting dates: {len(pre2012_dates)}", flush=True)
-
-    state = load_checkpoint()
-    done = set(state["done"])
-    remaining = [d for d in pre2012_dates if d not in done]
-    print(f"Done: {len(done)}, Remaining: {len(remaining)}", flush=True)
-
-    speeches_file = OUTPUT_DIR / "speeches.csv"
-    topics_file = OUTPUT_DIR / "topics.csv"
-    attendance_file = OUTPUT_DIR / "attendance.csv"
-    sittings_file = OUTPUT_DIR / "sittings.csv"
-
-    speeches_header = not speeches_file.exists()
-    topics_header = not topics_file.exists()
-    att_header = not attendance_file.exists()
-    sit_header = not sittings_file.exists()
-
-    total_speeches = 0
-    total_topics = 0
-
-    for i, date in enumerate(remaining):
-        parts = date.split("-")
-        date_ddmmyyyy = f"{parts[2]}-{parts[1]}-{parts[0]}"
-
+    dates = args.dates or _seed_dates(args.y0, args.y1)
+    _ensure_headers()
+    done = _done()
+    todo = [d for d in dates if d not in done]
+    print(f"Pre-2012 scrape: {len(dates)} dates, {len(todo)} remaining "
+          f"({len(done)} already done) -> {OUT_SP}", flush=True)
+    for i, date in enumerate(todo):
         try:
-            html, raw_data = fetch_full_report(date_ddmmyyyy)
-
-            if not html or len(html) < 100:
-                done.add(date)
-                continue
-
-            metadata = parse_sitting_metadata(html)
-            att_records = parse_attendance(html)
-            topics, speeches = parse_topics_and_speeches(html, date)
-
+            topics, speeches = scrape_date(date)
             if speeches:
-                cols = [
-                    "date", "speech_id", "topic_id", "speech_order",
-                    "member_name_original", "member_name", "text",
-                    "num_words", "num_characters", "num_sentences",
-                    "num_syllables", "is_chairing", "is_appointment", "is_noise",
-                ]
-                pd.DataFrame(speeches)[cols].to_csv(
-                    speeches_file, mode="a", header=speeches_header, index=False
-                )
-                speeches_header = False
-
-            if topics:
-                pd.DataFrame(topics).to_csv(
-                    topics_file, mode="a", header=topics_header, index=False
-                )
-                topics_header = False
-
-            if att_records:
-                att_df = pd.DataFrame(att_records)
-                att_df["date"] = date
-                att_df.to_csv(
-                    attendance_file, mode="a", header=att_header, index=False
-                )
-                att_header = False
-
-            sit_row = {
-                "date": date,
-                "parliament": metadata.get("parliament"),
-                "session": metadata.get("session"),
-                "volume": metadata.get("volume"),
-            }
-            pd.DataFrame([sit_row]).to_csv(
-                sittings_file, mode="a", header=sit_header, index=False
-            )
-            sit_header = False
-
-            total_speeches += len(speeches)
-            total_topics += len(topics)
-            done.add(date)
-
-            if (i + 1) % 20 == 0:
-                state = {"done": sorted(done)}
-                save_checkpoint(state)
-                print(
-                    f"  [{i+1}/{len(remaining)}] {date}: {len(topics)} topics, "
-                    f"{len(speeches)} speeches, {len(att_records)} attendance | "
-                    f"cumulative: {total_speeches:,} speeches",
-                    flush=True,
-                )
-
-            time.sleep(random.uniform(0.5, 1.0))
-
+                _append(topics, speeches)
+            print(f"[{i+1}/{len(todo)}] {date}: {len(topics)} topics, {len(speeches)} speeches",
+                  flush=True)
         except Exception as e:
-            print(f"  [{i+1}/{len(remaining)}] {date}: ERROR - {e}", flush=True)
-
-    state = {"done": sorted(done)}
-    save_checkpoint(state)
-    print(f"\nDone! {total_speeches:,} speeches, {total_topics:,} topics", flush=True)
+            print(f"[{i+1}/{len(todo)}] {date}: ERROR {type(e).__name__} {str(e)[:90]}", flush=True)
+    print("DONE", flush=True)
 
 
 if __name__ == "__main__":
