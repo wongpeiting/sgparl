@@ -45,6 +45,30 @@ _TYPE = {"oral-answer": "OA", "written-answer": "WA", "written-answer-na": "WANA
          "president-address": "BP", "presidential-address": "BP"}
 _APPT = re.compile(r"Minister|Prime Minister|Parliamentary Secretary|Mayor", re.I)
 _CHAIR = re.compile(r"Speaker|Chairman", re.I)
+# Comment markers that are NOT speakers (headings / structural), both markup eras.
+_SKIP = re.compile(r"^(TITLE_NAME|SUBTITLE_NAME|SECTION_NAME|COLUMN|PAGE|BEGIN\s+CDATA|"
+                   r"END\s+CDATA|HTML\s+STUFF|CDATA)", re.I)
+_HON = re.compile(r"^(?:Mr|Mrs|Ms|Mdm|Madam|Miss|Dr|Prof|Assoc\.?\s*Prof|A/?P|Encik|Inche|"
+                  r"Cik|Puan|Tuan|Haji|Hj|Dato'?|BG|COL|LTC)\.?\s+", re.I)
+
+
+def _speaker_from_marker(name_raw):
+    """Return (speaker, role, is_nominated) from a speaker-marking comment,
+    handling both the older '<Name> (Role)' form and the 2003-2011
+    '<!-- MP_NAME:Mr X -->' / 'MP_NAME:The Minister for Y (Mr Z)' form."""
+    m = re.match(r"^MP_NAME:\s*(.*)$", name_raw, re.I)
+    inner = (m.group(1) if m else name_raw).strip()
+    nominated = bool(re.search(r"Nominated", inner, re.I))
+    # "The <Role> (<Name>)"  -> an office-holder speaking under title
+    m = re.match(r"^The\s+(.*?)\s*\((.+?)\)\s*$", inner)
+    if m:
+        return _HON.sub("", m.group(2)).strip(), m.group(1).strip(), nominated
+    # "<Name> (<role or NMP designation>)"
+    m = re.match(r"^(.*?)\s*\((.+?)\)\s*$", inner)
+    if m:
+        role = "" if nominated else m.group(2).strip()
+        return _HON.sub("", m.group(1)).strip(), role, nominated
+    return _HON.sub("", inner).strip(), "", nominated
 
 
 def _content(html_file_name):
@@ -63,30 +87,46 @@ def _clean(body):
 
 
 def parse_report(html_content, topic_id, date):
-    """Split an sprs2 report HTML into speeches by <!-- Speaker (Role) --> markers."""
+    """Split an sprs2 report HTML into speeches by its speaker-marking comments.
+
+    Two markup eras share this endpoint: pre-2003 marks a speaker as
+    '<!-- Name (Role) -->', while the 2003-2011 reports use
+    '<!-- MP_NAME:Mr X -->' with '<!-- TITLE_NAME:... -->' for headings. We
+    handle both, skip the heading/structural markers, and keep a speaker's
+    extracted name even when it isn't in the MP roster (so backbenchers and
+    Nominated Members of that era aren't dropped)."""
     parts = re.split(r"<!--(.*?)-->", html_content, flags=re.S)
     speeches, order = [], 0
     for i in range(1, len(parts) - 1, 2):
         name_raw = re.sub(r"\s+", " ", parts[i]).strip()
-        if name_raw.lower().startswith(("column", "page")):
+        if not name_raw or _SKIP.match(name_raw):
             continue
         body = re.sub(r"^\s*(?:&nbsp;|\s)*<b>[^<]{0,120}?:</b>", "", parts[i + 1], count=1, flags=re.I)
         text = _clean(body)
         if len(text) < 3:
             continue
-        m = re.match(r"^(.*?)\s*\((.*?)\)\s*$", name_raw)
-        speaker_raw, role = (m.group(1).strip(), m.group(2).strip()) if m else (name_raw, "")
-        member = get_mp_name(speaker_raw) if speaker_raw else ""
+        speaker_raw, role, nominated = _speaker_from_marker(name_raw)
+        if not speaker_raw:
+            # a blank '<!-- MP_NAME: -->' marks a continuation of the current
+            # speaker's speech (the report breaks a long statement at column
+            # boundaries); fold the text back in rather than dropping it.
+            if speeches:
+                speeches[-1]["text"] += " " + text
+                speeches[-1]["num_words"] = len(speeches[-1]["text"].split())
+                speeches[-1]["num_characters"] = len(speeches[-1]["text"])
+            continue
+        member = get_mp_name(speaker_raw) or speaker_raw
+        disp = re.sub(r"^MP_NAME:\s*", "", name_raw, flags=re.I)  # tidy the raw tag
         order += 1
         speeches.append({
             "date": date, "topic_id": topic_id,
             "speech_id": f"{topic_id}-S-{order:05d}", "speech_order": order,
-            "member_name_original": name_raw, "member_name": member,
+            "member_name_original": disp, "member_name": member,
             "text": text, "num_words": len(text.split()), "num_characters": len(text),
             "num_sentences": "", "num_syllables": "", "party": "", "gender": "",
-            "is_appointment": bool(_APPT.search(role)),
-            "is_chairing": bool(_CHAIR.search(role)),
-            "is_noise": not member,
+            "is_appointment": bool(_APPT.search(name_raw)),
+            "is_chairing": bool(_CHAIR.search(name_raw)),
+            "is_noise": not speaker_raw,
         })
     return speeches
 
@@ -95,10 +135,13 @@ def scrape_date(date):
     """Return (topics, speeches) for one pre-2012 sitting date."""
     reports, _ = api._search_reports(date)
     topics, speeches = [], []
+    seen = set()  # one report file can be indexed under several sub-headings;
+    # parse each htmlFileName once or every speech in it is duplicated.
     for order, (_rid, row) in enumerate(sorted(reports.items()), 1):
         html_file = row.get("htmlFileName")
-        if not html_file:
+        if not html_file or html_file in seen:
             continue
+        seen.add(html_file)
         topic_id = html_file  # traceable to the official report
         content = _content(html_file)
         if not content:
