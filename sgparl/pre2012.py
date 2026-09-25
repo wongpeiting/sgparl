@@ -46,8 +46,12 @@ _TYPE = {"oral-answer": "OA", "written-answer": "WA", "written-answer-na": "WANA
 _APPT = re.compile(r"Minister|Prime Minister|Parliamentary Secretary|Mayor", re.I)
 _CHAIR = re.compile(r"Speaker|Chairman", re.I)
 # Comment markers that are NOT speakers (headings / structural), both markup eras.
-_SKIP = re.compile(r"^(TITLE_NAME|SUBTITLE_NAME|SECTION_NAME|COLUMN|PAGE|BEGIN\s+CDATA|"
+_SKIP = re.compile(r"^(TITLE_NAME|SUBTITLE_NAME|SECTION_NAME|END_COL_TITLE|BEGIN_COL_TITLE|"
+                   r"START_COL_TITLE|COL_TITLE|topictitle|COLUMN|PAGE|BEGIN\s+CDATA|"
                    r"END\s+CDATA|HTML\s+STUFF|CDATA)", re.I)
+# Bare '<!--a-->' anchors mark the MODERN hcMember HTML (2011+), which this
+# comment-splitter cannot parse; skip them so they never become a speaker.
+_ANCHOR = re.compile(r"^/?a$", re.I)
 _HON = re.compile(r"^(?:Mr|Mrs|Ms|Mdm|Madam|Miss|Dr|Prof|Assoc\.?\s*Prof|A/?P|Encik|Inche|"
                   r"Cik|Puan|Tuan|Haji|Hj|Dato'?|BG|COL|LTC)\.?\s+", re.I)
 
@@ -99,7 +103,7 @@ def parse_report(html_content, topic_id, date):
     speeches, order = [], 0
     for i in range(1, len(parts) - 1, 2):
         name_raw = re.sub(r"\s+", " ", parts[i]).strip()
-        if not name_raw or _SKIP.match(name_raw):
+        if not name_raw or _SKIP.match(name_raw) or _ANCHOR.match(name_raw):
             continue
         body = re.sub(r"^\s*(?:&nbsp;|\s)*<b>[^<]{0,120}?:</b>", "", parts[i + 1], count=1, flags=re.I)
         text = _clean(body)
