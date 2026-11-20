@@ -107,81 +107,156 @@ def parse_topics(date, topics_list):
 
 # --- Speeches ---
 
+# Things Hansard's editors add to the record that nobody said in the House.
+# They are removed from speech text (and so from word counts), but the
+# language a passage was spoken in is kept in its own columns.
+_LANG_TAG_RE = re.compile(
+    r"\(\s*In\s+(English|Mandarin|Malay|Tamil|Chinese|Hokkien|Cantonese|Teochew)\s*\)\s*:?",
+    re.IGNORECASE,
+)
+_EDITORIAL_RE = re.compile(
+    r"\[\s*(?:\(\s*proc text\s*\)|Please refer to|Applause|Laughter|Interruption"
+    r"|[^\[\]]*\bin the Chair\b|[^\[\]]*\bto (?:the )?hon\.? Members\b"
+    r"|\w+ Allotted Day)[^\[\]]*\]",
+    re.IGNORECASE,
+)
+# "Page: 79" paragraphs that the 2013-2016 reports drop into the middle of
+# speeches, sometimes mid-sentence.
+_PAGE_RE = re.compile(r"^\s*Page\s*:?\s*\d+\s*$", re.IGNORECASE)
+# Plain <h6> headings are mostly timestamps ("11.15 am"); the italic ones are
+# sub-headings such as Committee of Supply cut titles.
+_TIME_RE = re.compile(r"^\s*\d{1,2}[.:]\d{2}\s*(?:am|pm|noon)?\s*$", re.IGNORECASE)
+
+
+def _clean_text(text):
+    text = _EDITORIAL_RE.sub(" ", text)
+    text = text.replace("(proc text)", " ").replace("proc text", " ")
+    return re.sub(r"[ \t\xa0]+", " ", text).strip()
+
+
+def _speaker_element(p):
+    """Return the run of label elements a paragraph opens with, or [].
+
+    The label is normally one or more leading <strong> tags (a long label is
+    sometimes split across several: "Mr Liang Eng Hwa (Holland-Bukit " +
+    "Timah" + ")"). The Oct 2011 - Aug 2012 reports wrap it in
+    <span class="ph hcInline hcMember"> instead. Bold text in the middle of a
+    paragraph is emphasis, not a speaker.
+
+    Any question number before the label is returned with it, so both can be
+    removed from the speech text.
+    """
+    label = []
+    for node in p.contents:
+        if isinstance(node, str):
+            # Whitespace, or the number before a parliamentary question
+            # ("3 <strong>Mr X</strong> asked ...").
+            if node.strip() in ("", ":"):
+                continue
+            if not label and re.fullmatch(r"\s*(?:\d{1,3}\s*\.?|\([a-z]{1,3}\))\s*", node):
+                label.append(node)
+                continue
+            break
+        is_member_span = (node.name == "span"
+                          and "hcMember" in " ".join(node.get("class") or []))
+        if node.name == "strong" or is_member_span:
+            label.append(node)
+            continue
+        break
+    if not any(not isinstance(n, str) for n in label):
+        return []
+    return label
+
+
+def _split_language(text, current):
+    """Split a paragraph at its (In X) tags.
+
+    Returns [(language, text), ...] and the language in force at the end.
+    `current` is the language carried over from the speaker's previous
+    paragraph (a vernacular passage runs until "(In English)" or a new speaker).
+    """
+    parts = []
+    pos = 0
+    for m in _LANG_TAG_RE.finditer(text):
+        parts.append((current, text[pos:m.start()]))
+        current = m.group(1).title()
+        pos = m.end()
+    parts.append((current, text[pos:]))
+    return [(lang, t) for lang, t in parts if t.strip()], current
+
 
 def _process_content(soup):
-    """Extract speakers and texts from BeautifulSoup-parsed HTML content.
+    """Extract speeches from BeautifulSoup-parsed HTML content.
 
-    Ported from transform/speeches.py:process_content.
+    Returns a list of dicts (speaker, text, subheading, languages,
+    vernacular_words), one per speech, in order.
     """
-    speakers = []
-    texts = []
+    paras = []
+    subheading = ""
+    speaker = ""
+    language = "English"
 
-    for index, p in enumerate(soup.find_all("p")):
-        try:
-            if p.strong:
-                strong_text = str(p.strong.text).strip()
-                if (strong_text == "" or len(strong_text) < 3) and speakers:
-                    speaker = speakers[-1]
-                else:
-                    speaker = strong_text
-                text = str(p.find("strong").next_sibling)
-                spans = p.find_all("span")
-                if spans:
-                    text = text + " " + " ".join(s.get_text() for s in spans)
-            else:
-                if speakers:
-                    speaker = speakers[-1]
-                else:
-                    speaker = ""
-                text = str(p.text)
+    for el in soup.find_all(["p", "h6"]):
+        if el.name == "h6":
+            heading = el.get_text(" ", strip=True)
+            if heading and not _TIME_RE.match(heading):
+                subheading = re.sub(r"\s+", " ", heading)
+            continue
+        if el.find_parent("p") is not None:
+            continue
 
-            # Strip leading colon (speaker-name separator) but preserve
-            # colons in text content (times like "1:20 pm", ratios, etc.)
-            text = (text.strip()
-                    .replace("\xa0", " ")
-                    .replace("\t", " "))
-            text = text.lstrip(":").strip()
+        label = _speaker_element(el)
+        # Join split labels without adding spaces: they can break mid-word.
+        label_text = re.sub(r"\s+", " ", "".join(
+            n.get_text() for n in label if not isinstance(n, str))).strip()
+        if label and len(label_text.rstrip(":").strip()) >= 3:
+            new_speaker = label_text.rstrip(":").strip()
+            if new_speaker != speaker:
+                language = "English"
+            speaker = new_speaker
+            for n in label:
+                n.extract()
+        raw = el.get_text().replace("\xa0", " ").replace("\t", " ")
+        if _PAGE_RE.match(raw):
+            continue
+        # Strip leading colon (speaker-name separator) but keep colons in the
+        # text itself (times like "1:20 pm", ratios, etc.)
+        raw = raw.strip().lstrip(":").strip()
+        segments, language = _split_language(raw, language)
+        for lang, seg in segments:
+            seg = _clean_text(seg).lstrip(":").strip()
+            if seg:
+                paras.append(dict(speaker=speaker, text=seg, subheading=subheading, language=lang))
 
-            speakers.append(speaker)
-            texts.append(text)
-        except AttributeError as e:
-            print(f"  Warning: parse error at paragraph {index} (no speaker tag): {e}")
-
-    # Combine consecutive texts by same speaker.
-    # Exception: oral questions start with "asked" / "to ask" — these are
-    # separate speeches even when the same MP asks multiple questions.
-    revised_speakers = []
-    revised_texts = []
-    last_speaker = None
-
-    for index in range(len(speakers)):
-        if (
-            last_speaker == speakers[index]
-            and not texts[index].strip().lower().startswith("asked")
-            and "to ask" not in texts[index].strip().lower()[:10]
-        ):
-            revised_texts[-1] += " " + texts[index]
+    # Combine consecutive paragraphs by the same speaker under the same
+    # sub-heading. Exception: oral questions start with "asked" / "to ask" --
+    # these are separate speeches even when the same MP asks several.
+    speeches = []
+    for para in paras:
+        t = para["text"].strip().lower()
+        prev = speeches[-1] if speeches else None
+        if (prev and prev["speaker"] == para["speaker"]
+                and prev["subheading"] == para["subheading"]
+                and not t.startswith("asked") and "to ask" not in t[:10]):
+            prev["text"] += " " + para["text"]
         else:
-            revised_speakers.append(speakers[index])
-            revised_texts.append(texts[index])
-            last_speaker = speakers[index]
+            prev = dict(speaker=para["speaker"], text=para["text"], subheading=para["subheading"],
+                        _langs=[], _vwords=0, _lang=para["language"])
+            speeches.append(prev)
+        if para["language"] != "English":
+            if para["language"] not in prev["_langs"]:
+                prev["_langs"].append(para["language"])
+            prev["_vwords"] += len(para["text"].split())
+        prev["_lang"] = para["language"]
 
-    return revised_speakers, revised_texts
+    return [dict(speaker=s["speaker"], text=s["text"], subheading=s["subheading"],
+                 languages=",".join(s["_langs"]), vernacular_words=s["_vwords"])
+            for s in speeches]
 
 
 def _clean_rows(df):
-    """Clean speech text: strip HTML, remove boilerplate.
-
-    Ported from transform/speeches.py:clean_rows.
-    """
-    df["text"] = df["text"].apply(
-        lambda x: BeautifulSoup(x, "html.parser").get_text()
-    )
-    df["text"] = df["text"].str.replace("proc text", "", case=False)
-    df["text"] = df["text"].str.replace(r"Page  \d+", "", regex=True)
-    df["text"] = df["text"].str.replace("None", "")
-    df = df[df["text"].astype(str).str.strip() != ""]
-    return df
+    """Drop speeches left empty after cleaning."""
+    return df[df["text"].astype(str).str.strip() != ""]
 
 
 def _speech_cid(row):
@@ -191,17 +266,19 @@ def _speech_cid(row):
 def _parse_topic_speeches(content, topic_cid):
     """Parse speeches from a single topic's HTML content."""
     soup = BeautifulSoup(content, "html.parser")
-    speakers, texts = _process_content(soup)
-
-    cleaned_speakers = [get_mp_name(speaker) for speaker in speakers]
+    speeches = _process_content(soup)
+    speakers = [sp["speaker"] for sp in speeches]
 
     df = pd.DataFrame(
         {
-            "date": [topic_cid[:10]] * len(speakers),
-            "topic_id": [topic_cid] * len(speakers),
+            "date": [topic_cid[:10]] * len(speeches),
+            "topic_id": [topic_cid] * len(speeches),
             "member_name_original": speakers,
-            "member_name": cleaned_speakers,
-            "text": texts,
+            "member_name": [get_mp_name(speaker) for speaker in speakers],
+            "text": [sp["text"] for sp in speeches],
+            "subheading": [sp["subheading"] for sp in speeches],
+            "languages": [sp["languages"] for sp in speeches],
+            "vernacular_words": [sp["vernacular_words"] for sp in speeches],
         }
     )
 
@@ -232,6 +309,7 @@ def parse_speeches(date, topics_list):
                 "date", "speech_id", "topic_id", "speech_order",
                 "member_name_original", "member_name", "text",
                 "num_words", "num_characters", "num_sentences", "num_syllables",
+                "subheading", "languages", "vernacular_words",
             ]
         )
 
@@ -257,5 +335,6 @@ def parse_speeches(date, topics_list):
             "date", "speech_id", "topic_id", "speech_order",
             "member_name_original", "member_name", "text",
             "num_words", "num_characters", "num_sentences", "num_syllables",
+            "subheading", "languages", "vernacular_words",
         ]
     ]

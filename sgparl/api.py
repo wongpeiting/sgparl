@@ -1,26 +1,25 @@
 # sgparl/api.py
-"""Post-2012 Hansard scraping against the current sprs3 API.
+"""Post-2012 Hansard scraping against the sprs.parl.gov.sg API.
 
-The legacy ``GET /search/getHansardReport/?sittingDate=...`` endpoint that this
-module used to call was retired when Parliament rebuilt the Hansard portal as an
-Angular SPA (the sprs3 silo). It now returns HTTP 500 for every date. The live
-site fetches data through three POST endpoints instead:
+Two routes to a sitting, tried in this order:
 
-  * ``POST /search/searchResult``    -- enumerate the reports for a date range.
-  * ``POST /search/getHansardTopic`` -- fetch one report's full HTML content.
-  * ``POST /search/fetchData``       -- filter options incl. the MP roster.
+  1. ``POST /search/getHansardReport`` with ``{"sittingDate": "DD-MM-YYYY"}``.
+     The whole sitting in one call, in the shape ``parse.py`` consumes:
+     ``metadata`` (with the start time), the roll-call ``attendanceList``,
+     ``takesSectionVOList`` and ``vernacularList``. Only GET on this endpoint
+     was retired; POST with a JSON body still works (checked 20 Nov 2026 on
+     sittings from 2013 to 2026). A date with no sitting returns
+     ``{"errorCode": 500, "description": "Unable to process the request..."}``.
 
-``fetch(date)`` is an adapter: it drives the two content endpoints and rebuilds
-the ``{metadata, attendanceList, takesSectionVOList}`` structure that the rest of
-the pipeline (``parse.py``) already knows how to consume, so no other module had
-to change.
+  2. If that fails, rebuild the sitting from the search endpoints the site
+     itself uses:
 
-Two things the old date-level report used to carry are not exposed by the new
-endpoints and are returned best-effort:
-  * the sitting's roll-call attendance list (returned empty -> attendance.csv is
-    empty for post-2012; correct it later from speech activity if needed);
-  * the sitting start time (unknown -> sittings.csv datetime/duration are blank).
-Speech content -- the thing that actually matters -- is fully recovered.
+       * ``POST /search/searchResult``    -- enumerate the reports for a date.
+       * ``POST /search/getHansardTopic`` -- fetch one report's full HTML.
+
+     This route has no attendance list or start time (returned empty/blank),
+     and its paging is load-balanced across nodes that disagree, so it is the
+     fallback, not the default.
 """
 import datetime
 import time
@@ -252,8 +251,33 @@ def _build_metadata(topic_meta, date_str):
     }
 
 
+def _fetch_report(date):
+    """Fetch a whole sitting from getHansardReport. Returns the report dict,
+    or None if the date has no report (or the endpoint is unavailable).
+
+    The no-sitting reply is an instant errorCode 500, so it is asked twice
+    rather than retried with backoff: one repeat separates a real non-sitting
+    day from a passing hiccup without spending the retry budget on every
+    day off.
+    """
+    for attempt in range(2):
+        try:
+            resp = _session.post(f"{BASE}/getHansardReport",
+                                 json={"sittingDate": _to_ddmmyyyy(date)}, timeout=45)
+            data = resp.json() if resp.status_code == 200 else None
+        except (requests.RequestException, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("metadata") and data.get("takesSectionVOList"):
+            return data
+        if attempt == 0:
+            time.sleep(1)
+    return None
+
+
 def check_sitting(date):
     """Return True if the date has a parliamentary sitting. Never raises."""
+    if _fetch_report(date) is not None:
+        return True
     try:
         rows = _as_list(_post("searchResult", _search_body(date, 0)))
         rows = [r for r in rows if r.get("reportId")]
@@ -268,7 +292,13 @@ def fetch(date):
     Returns {"metadata": ..., "attendanceList": [...], "takesSectionVOList": [...]}.
     Raises NoSittingError if the date has no reports.
     """
-    print(f"Enumerating reports: {date}")
+    report = _fetch_report(date)
+    if report is not None:
+        print(f"Fetched sitting report: {date} "
+              f"({len(report['takesSectionVOList'])} sections)")
+        return report
+
+    print(f"Enumerating reports: {date} (sitting report unavailable; using search)")
     reports, max_result = _search_reports(date)
     if not reports:
         raise NoSittingError(f"No sitting found for {date}")

@@ -69,6 +69,7 @@ class TestParseSpeeches:
             "date", "speech_id", "topic_id", "speech_order",
             "member_name_original", "member_name", "text",
             "num_words", "num_characters", "num_sentences", "num_syllables",
+            "subheading", "languages", "vernacular_words",
         ]
         assert list(df.columns) == expected_cols
         assert len(df) > 0
@@ -144,3 +145,68 @@ class TestEnrichment:
         })
         enriched = resolve_role_titles(df)
         assert enriched["is_noise"].iloc[0] == True
+
+
+def _speeches(html):
+    return parse_speeches("2025-03-04", [{"title": "t", "sectionType": "OS", "content": html}])
+
+
+class TestSpeechText:
+    def test_whole_paragraph_after_label_is_kept(self):
+        df = _speeches(
+            '<p><strong>Mr Gan Thiam Poh (Pasir Ris-Punggol)&nbsp;</strong>(<em>In Mandarin</em>)'
+            '<em>: </em>[<em>Please refer to <a href="x">Vernacular Speech</a></em>.] '
+            'It was announced in the Budget that more anchor operators will come in.</p>'
+        )
+        assert df["text"].iloc[0] == "It was announced in the Budget that more anchor operators will come in."
+        assert df["member_name"].iloc[0] == "Gan Thiam Poh"
+
+    def test_language_tags_removed_and_recorded(self):
+        df = _speeches(
+            "<p><strong>Mr A Tan (Bishan)</strong>: Sir, may I speak in Malay?</p>"
+            "<p>(In Malay): Terima kasih translated as thank you all.</p>"
+            "<p>Second Malay paragraph here.</p>"
+            "<p>(In English): Back to English now.</p>"
+        )
+        row = df.iloc[0]
+        assert "(In" not in row["text"]
+        assert row["languages"] == "Malay"
+        assert row["vernacular_words"] == len("Terima kasih translated as thank you all. Second Malay paragraph here.".split())
+
+    def test_editorial_notes_and_page_markers_removed(self):
+        df = _speeches(
+            "<p><strong>Mr A Tan (Bishan)</strong>: I support the Bill. [Applause.]</p>"
+            "<p><span>Page: 79</span></p>"
+            "<p>[(proc text) Question put, and agreed to. (proc text)]</p>"
+            "<p>None of us disagree.</p>"
+        )
+        text = df["text"].iloc[0]
+        assert text == "I support the Bill. None of us disagree."
+
+    def test_split_label_and_question_number(self):
+        df = _speeches(
+            "<p><strong>Mr Liang Eng Hwa (Holland-Bukit </strong><strong>Timah)</strong>: Chairman, sir.</p>"
+            "<p>3 <strong>Ms B Lim</strong> asked the Minister for Health whether X.</p>"
+        )
+        assert df["member_name_original"].tolist() == ["Mr Liang Eng Hwa (Holland-Bukit Timah)", "Ms B Lim"]
+        assert df["text"].iloc[1].startswith("asked the Minister")
+
+    def test_bold_mid_paragraph_is_not_a_speaker(self):
+        df = _speeches(
+            "<p><strong>Mr A Tan (Bishan)</strong>: First point.</p>"
+            "<p>The scheme is called <strong>Healthier SG</strong> and it works.</p>"
+        )
+        assert len(df) == 1
+        assert "Healthier SG and it works" in df["text"].iloc[0]
+
+    def test_subheading_from_italic_h6_and_splits_speeches(self):
+        df = _speeches(
+            "<h6><em>Childcare Anchor Operators</em></h6>"
+            "<p><strong>Mr A Tan (Bishan)</strong>: Cut one.</p>"
+            "<h6>3.15 pm</h6>"
+            "<p>Still cut one.</p>"
+            "<h6><em>Levies</em></h6>"
+            "<p>Cut two.</p>"
+        )
+        assert df["subheading"].tolist() == ["Childcare Anchor Operators", "Levies"]
+        assert df["text"].tolist() == ["Cut one. Still cut one.", "Cut two."]
