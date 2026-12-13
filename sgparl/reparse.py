@@ -18,6 +18,7 @@ import pandas as pd
 
 from sgparl.utils import get_mp_name
 from sgparl.enrich import resolve_role_titles, summarise_resolutions
+from sgparl.presiding import resolve_presiding
 
 
 def reparse(filepath):
@@ -35,6 +36,8 @@ def reparse(filepath):
 
     # Resolve role titles (PM, Chief Minister) to actual names by date
     df = resolve_role_titles(df)
+    # Name presiding officers ("Mr Speaker" -> the Speaker that day); runs after get_mp_name, which reduces them to a bare role.
+    df = resolve_presiding(df)
 
     changed = (old.fillna("") != df["member_name"].fillna("")).sum()
     empty_before = (old.fillna("") == "").sum() + old.isna().sum()

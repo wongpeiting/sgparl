@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from sgparl import api
 from sgparl.api import fetch, check_sitting, NoSittingError
 from sgparl.enrich import resolve_role_titles
+from sgparl.presiding import resolve_presiding
 from sgparl.parse import parse_sittings, parse_attendance, parse_topics, parse_speeches, extract_adjournment_time
 
 
@@ -266,6 +267,7 @@ def _process_one_date(date):
 
     dfs = _enrich_with_members(dfs)
     dfs["speeches"] = resolve_role_titles(dfs["speeches"])
+    dfs["speeches"] = resolve_presiding(dfs["speeches"])
     dfs = _correct_attendance(dfs)
     return dfs
 

@@ -29,6 +29,8 @@ from pathlib import Path
 import pandas as pd
 
 from sgparl import api
+from sgparl.presiding import resolve_presiding
+from sgparl.procedural import split_procedural
 from sgparl.utils import get_mp_name
 
 DATA = Path(__file__).parent.parent / "data" / "hansard"
@@ -132,7 +134,27 @@ def parse_report(html_content, topic_id, date):
             "is_chairing": bool(_CHAIR.search(name_raw)),
             "is_noise": not speaker_raw,
         })
-    return speeches
+    return _split_procedural_rows(speeches, topic_id)
+
+
+def _split_procedural_rows(speeches, topic_id):
+    """Move the House's own record ("Question put, and agreed to.", division lists, "Adjourned accordingly ...") out of the last speaker's speech into a row with no speaker (as Open Hansard does), then renumber."""
+    out = []
+    for sp in speeches:
+        speech, proc = split_procedural(sp["text"], sp["member_name_original"], sp["member_name"], chair=sp["is_chairing"])
+        if not proc:
+            out.append(sp)
+            continue
+        if speech:
+            out.append({**sp, "text": speech})
+        out.append({**sp, "member_name_original": "", "member_name": "", "text": proc,
+                    "is_appointment": False, "is_chairing": False, "is_noise": True})
+    for order, sp in enumerate(out, 1):
+        sp["speech_order"] = order
+        sp["speech_id"] = f"{topic_id}-S-{order:05d}"
+        sp["num_words"] = len(sp["text"].split())
+        sp["num_characters"] = len(sp["text"])
+    return out
 
 
 def scrape_date(date):
@@ -158,6 +180,10 @@ def scrape_date(date):
                        "title": (row.get("title") or "")[:200], "section_type": sect})
         speeches.extend(sp)
         time.sleep(api.REQUEST_PAUSE)
+    if speeches:
+        # Name presiding officers from the sitting's own labels and chair notes.
+        df = resolve_presiding(pd.DataFrame(speeches))
+        speeches = df.to_dict("records")
     return topics, speeches
 
 

@@ -5,6 +5,7 @@ from datetime import datetime
 from bs4 import BeautifulSoup
 import pandas as pd
 
+from sgparl.procedural import split_procedural
 from sgparl.utils import (
     get_mp_name,
     count_syllables,
@@ -108,6 +109,9 @@ def parse_topics(date, topics_list):
 # --- Speeches ---
 
 
+_CHAIR_NOTE_RE = re.compile(r"^\[[^\[\]]*\bin the Chair\s*\]\.?$", re.IGNORECASE)
+
+
 def _process_content(soup):
     """Extract speakers and texts from BeautifulSoup-parsed HTML content.
 
@@ -115,9 +119,17 @@ def _process_content(soup):
     """
     speakers = []
     texts = []
+    notes_before = {}  # paragraph position -> chair notes printed just before it
 
     for index, p in enumerate(soup.find_all("p")):
         try:
+            # "[Deputy Speaker (Mr X) in the Chair]" is an editorial note that
+            # the chair changed, not a speaker. Drop it so the speech around it
+            # stays with whoever was speaking (as Open Hansard does).
+            note = p.get_text(" ", strip=True).replace("\ufeff", "").strip()
+            if p.strong and _CHAIR_NOTE_RE.match(note):
+                notes_before.setdefault(len(speakers), []).append(note)
+                continue
             if p.strong:
                 strong_text = str(p.strong.text).strip()
                 if (strong_text == "" or len(strong_text) < 3) and speakers:
@@ -150,11 +162,22 @@ def _process_content(soup):
     # Combine consecutive texts by same speaker.
     # Exception: oral questions start with "asked" / "to ask" — these are
     # separate speeches even when the same MP asks multiple questions.
+    # A chair note does not break a speech: the speech stays whole and the note
+    # becomes a row with no speaker straight after it (Open Hansard keeps such
+    # lines as non-speech rows), so the presiding officer can be resolved later.
     revised_speakers = []
     revised_texts = []
     last_speaker = None
+    pending_notes = []
+
+    def flush_notes():
+        for n in pending_notes:
+            revised_speakers.append("")
+            revised_texts.append(n)
+        pending_notes.clear()
 
     for index in range(len(speakers)):
+        pending_notes.extend(notes_before.get(index, []))
         if (
             last_speaker == speakers[index]
             and not texts[index].strip().lower().startswith("asked")
@@ -162,9 +185,12 @@ def _process_content(soup):
         ):
             revised_texts[-1] += " " + texts[index]
         else:
+            flush_notes()
             revised_speakers.append(speakers[index])
             revised_texts.append(texts[index])
             last_speaker = speakers[index]
+    pending_notes.extend(notes_before.get(len(speakers), []))
+    flush_notes()
 
     return revised_speakers, revised_texts
 
@@ -207,8 +233,26 @@ def _parse_topic_speeches(content, topic_cid):
 
     if len(df) > 0:
         df = _clean_rows(df)
+        df = _split_procedural_rows(df)
 
     return df
+
+
+def _split_procedural_rows(df):
+    """Give the record's "[() ... ()]" procedural text a row of its own with no speaker (as Open Hansard does), instead of crediting it to the last speaker."""
+    rows = []
+    for r in df.to_dict("records"):
+        if not r["member_name"]:
+            rows.append(r)
+            continue
+        speech, proc = split_procedural(r["text"], bracketed=True)
+        if not proc:
+            rows.append(r)
+            continue
+        if speech:
+            rows.append({**r, "text": speech})
+        rows.append({**r, "member_name_original": "", "member_name": "", "text": proc})
+    return pd.DataFrame(rows, columns=df.columns)
 
 
 def parse_speeches(date, topics_list):

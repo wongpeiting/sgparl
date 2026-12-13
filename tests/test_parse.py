@@ -144,3 +144,42 @@ class TestEnrichment:
         })
         enriched = resolve_role_titles(df)
         assert enriched["is_noise"].iloc[0] == True
+
+
+class TestChairNotes:
+    """An "[X in the Chair]" note is not a speaker: the speech around it stays whole, and the note becomes a row with no speaker after it."""
+
+    def _parse(self, html):
+        from bs4 import BeautifulSoup
+        from sgparl.parse import _process_content
+        return _process_content(BeautifulSoup(html, "html.parser"))
+
+    def test_note_mid_speech_does_not_take_over_the_speech(self):
+        html = (
+            "<p><strong>The Senior Minister of State (Dr Amy Khor Lean Suan)</strong>: First part.</p>"
+            "<p><strong>[Deputy Speaker (Ms Jessica Tan Soon Neo) in the Chair]</strong></p>"
+            "<p>Plastics, which are made from fossil fuels.</p>"
+        )
+        speakers, texts = self._parse(html)
+        assert speakers == ["The Senior Minister of State (Dr Amy Khor Lean Suan)", ""]
+        assert "First part." in texts[0] and "Plastics" in texts[0]
+        assert "in the Chair" not in texts[0]
+        assert texts[1] == "[Deputy Speaker (Ms Jessica Tan Soon Neo) in the Chair]"
+
+    def test_note_without_deputy_name(self):
+        html = (
+            "<p><strong>Mr Pritam Singh</strong>: Sir, one.</p>"
+            "<p><strong>[Mr Speaker in the Chair]</strong></p>"
+            "<p>Two.</p>"
+            "<p><strong>Mr Speaker</strong>: Thank you.</p>"
+        )
+        speakers, texts = self._parse(html)
+        assert speakers == ["Mr Pritam Singh", "", "Mr Speaker"]
+        assert texts[0] == "Sir, one. Two."
+        assert texts[1] == "[Mr Speaker in the Chair]"
+
+    def test_note_before_any_speaker_leaves_text_unattributed(self):
+        html = "<p><strong>[Mdm Speaker in the Chair]</strong></p><p>Debate resumed.</p>"
+        speakers, texts = self._parse(html)
+        assert speakers == ["", ""]
+        assert texts == ["[Mdm Speaker in the Chair]", "Debate resumed."]
