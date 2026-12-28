@@ -12,7 +12,9 @@ from datetime import datetime, timedelta
 from sgparl import api
 from sgparl.api import fetch, check_sitting, NoSittingError
 from sgparl.enrich import resolve_role_titles
-from sgparl.parse import parse_sittings, parse_attendance, parse_topics, parse_speeches, extract_adjournment_time
+from sgparl.parse import (
+    extract_adjournment_time, parse_attendance, parse_debate, parse_sittings, parse_topics,
+)
 
 
 def _seeds_path():
@@ -30,31 +32,26 @@ def _load_members(parliament=None):
 
     If parliament number is given, filter to that parliament term.
     This handles MPs who changed party between terms (e.g. NMP -> PAP).
-    Falls back to the most recent entry if no parliament match found.
+    Leave unmatched terms blank to avoid projecting later affiliations backwards.
     """
     members_file = _members_path()
     if not members_file.exists():
         return {}
     df = pd.read_csv(members_file)
 
-    if parliament and "parliament" in df.columns:
-        # Filter to matching parliament, fall back to latest entry
-        result = {}
-        for name in df["mp_name"].unique():
-            mp_rows = df[df["mp_name"] == name]
-            match = mp_rows[mp_rows["parliament"] == parliament]
-            if len(match):
-                row = match.iloc[0]
-            else:
-                row = mp_rows.sort_values("parliament").iloc[-1]
-            result[name] = {"party": row["party"], "gender": row["gender"]}
-        return result
-    else:
-        # No parliament filter — use latest entry per MP
-        result = {}
-        for _, row in df.iterrows():
-            result[row["mp_name"]] = {"party": row["party"], "gender": row["gender"]}
-        return result
+    if "parliament" in df.columns:
+        if parliament is None:
+            return {}
+        df = df[pd.to_numeric(df["parliament"], errors="coerce") == parliament]
+    result = {}
+    for name, rows in df.groupby("mp_name"):
+        # Preserve missing or conflicting values instead of borrowing from
+        # another sitting or inferring them from the speaker's name.
+        result[name] = {}
+        for field in ("party", "gender"):
+            values = rows[field].dropna().unique()
+            result[name][field] = values[0] if len(values) == 1 else ""
+    return result
 
 
 def _enrich_with_members(dataframes):
@@ -62,12 +59,11 @@ def _enrich_with_members(dataframes):
     # Get parliament number from sittings data
     parliament = None
     if "sittings" in dataframes and len(dataframes["sittings"]):
-        parliament = int(dataframes["sittings"]["parliament"].iloc[0])
+        number = dataframes["sittings"]["parliament"].iloc[0]
+        if str(number).strip().isdigit():
+            parliament = int(number)
 
     members = _load_members(parliament=parliament)
-    if not members:
-        return dataframes
-
     for key in ("attendance", "speeches"):
         if key in dataframes:
             df = dataframes[key]
@@ -92,6 +88,8 @@ def _correct_attendance(dataframes):
 
     att = dataframes["attendance"]
     speeches = dataframes["speeches"]
+    if att.empty or speeches.empty:
+        return dataframes
 
     # Build set of (member_name, date) pairs where the MP spoke
     spoke_pairs = set(
@@ -121,7 +119,7 @@ def resolve_dates(dates=None, date_from=None, date_to=None):
     If date_from/date_to given, filter seeds/dates.csv for sitting dates in range.
     """
     if dates:
-        return sorted(dates)
+        return sorted(set(dates))
 
     seeds_file = _seeds_path()
     if not seeds_file.exists():
@@ -216,29 +214,37 @@ def save_output(dataframes, output_dir, fmt):
 def append_csv(dataframes, output_dir):
     """Append each DataFrame to its CSV, writing the header only for new files.
 
-    This makes long, multi-date scrapes crash-safe and resumable: each sitting's
-    rows land on disk as soon as it's parsed, so an interruption loses at most
-    the date in flight.
+    Roll back this sitting on a write error or keyboard interrupt. Write
+    sittings.csv last so a partial export doesn't mark a date as complete.
     """
     os.makedirs(output_dir, exist_ok=True)
-    for name, df in dataframes.items():
-        path = os.path.join(output_dir, f"{name}.csv")
-        header = not os.path.exists(path)
-        df.to_csv(path, mode="a", header=header, index=False)
+    offsets = {}
+    try:
+        for name in sorted(dataframes, key=lambda key: key == "sittings"):
+            path = Path(output_dir) / f"{name}.csv"
+            offsets[path] = path.stat().st_size if path.exists() else None
+            dataframes[name].to_csv(path, mode="a", header=not offsets[path], index=False)
+    except (Exception, KeyboardInterrupt):
+        for path, offset in offsets.items():
+            if offset is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.truncate(path, offset)
+        raise
 
 
-def _already_scraped_dates(output_dir):
-    """Dates already present in an existing speeches.csv (for --resume)."""
-    path = os.path.join(output_dir, "speeches.csv")
+def _already_scraped_dates(output_dir, table="speeches.csv"):
+    """Dates already present in a previously exported table."""
+    path = os.path.join(output_dir, table)
     if not os.path.exists(path):
         return set()
     try:
         return set(pd.read_csv(path, usecols=["date"])["date"].astype(str).unique())
-    except Exception:
-        return set()
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"Cannot resume from {path}: {exc}") from exc
 
 
-def _process_one_date(date):
+def _process_one_date(date, *, with_events=False):
     """Fetch, parse and enrich a single sitting. Returns a dict of DataFrames,
     or None if the date has no sitting."""
     data = fetch(date)
@@ -257,15 +263,22 @@ def _process_one_date(date):
     else:
         sitting_df["duration_hours"] = ""
 
+    speeches, events = parse_debate(date, data["takesSectionVOList"])
+    if not events.empty:
+        unattributed = (events["kind"] == "unattributed").sum()
+        if unattributed:
+            print(f"  [{date}] {unattributed} unattributed blocks. "
+                  "Review events.csv or rerun with --with-events in a new directory.")
     dfs = {
         "sittings": sitting_df,
         "attendance": parse_attendance(date, data["attendanceList"]),
         "topics": parse_topics(date, data["takesSectionVOList"]),
-        "speeches": parse_speeches(date, data["takesSectionVOList"]),
+        "speeches": resolve_role_titles(speeches),
     }
+    if with_events:
+        dfs["events"] = events
 
     dfs = _enrich_with_members(dfs)
-    dfs["speeches"] = resolve_role_titles(dfs["speeches"])
     dfs = _correct_attendance(dfs)
     return dfs
 
@@ -291,6 +304,10 @@ def main():
         "--fresh", action="store_true",
         help="Delete existing output and re-scrape from scratch "
              "(default: resume, skipping dates already scraped)",
+    )
+    parser.add_argument(
+        "--with-events", action="store_true",
+        help="Include source order, headings, procedures and attribution in events.csv/JSON.",
     )
     parser.add_argument(
         "--workers", type=int, default=1,
@@ -330,14 +347,27 @@ def main():
     # Resumable by default: skip dates already present in the output. Each date
     # is written to disk as it completes, so an interrupted multi-hour scrape can
     # be re-run and picks up where it left off. Pass --fresh to start over.
+    tables = ["sittings", "attendance", "topics", "speeches"]
+    if args.with_events:
+        tables.append("events")
     if args.fresh:
-        for name in ("sittings", "attendance", "topics", "speeches"):
+        for name in tables + ([] if args.with_events else ["events"]):
             for ext in ("csv", "json"):
                 p = os.path.join(args.output, f"{name}.{ext}")
                 if os.path.exists(p):
                     os.remove(p)
 
-    done = _already_scraped_dates(args.output)
+    if (Path(args.output, "sittings.json").exists()
+            and not Path(args.output, "sittings.csv").exists()):
+        parser.error("JSON-only output already exists. Use a new --output directory.")
+    done = _already_scraped_dates(args.output, "sittings.csv")
+    event_dates = _already_scraped_dates(args.output, "events.csv")
+    if event_dates != (done if args.with_events else set()):
+        parser.error("Output uses a different event history. Use a new --output directory.")
+    if (_already_scraped_dates(args.output, "topics.csv") != done or
+            not _already_scraped_dates(args.output).issubset(done) or
+            (done and not Path(args.output, "speeches.csv").exists())):
+        parser.error("Inconsistent output tables. Check the files or use a new --output directory.")
     todo = [d for d in dates if d not in done]
     if done:
         print(f"Resuming: {len(done)} date(s) already scraped, {len(todo)} to go.")
@@ -345,9 +375,10 @@ def main():
           + (f": {', '.join(todo)}" if len(todo) <= 12 else f" ({todo[0]} ... {todo[-1]})"))
 
     scraped = 0
+    failed = []
     for date in todo:
         try:
-            dfs = _process_one_date(date)
+            dfs = _process_one_date(date, with_events=args.with_events)
             append_csv(dfs, args.output)
             scraped += 1
             print(f"  [{date}] Done "
@@ -355,26 +386,29 @@ def main():
         except NoSittingError:
             print(f"  [{date}] No sitting found, skipping")
         except Exception as e:
+            failed.append(date)
             print(f"  [{date}] Error: {e} -- will retry on next run")
 
     if scraped == 0 and not done:
         print("No data scraped.")
-        sys.exit(0)
+        sys.exit(1 if failed else 0)
 
     # CSVs are the source of truth (written incrementally). If JSON was asked
     # for, regenerate it once at the end from the complete CSVs.
     if args.fmt in ("json", "both"):
         print("\nWriting JSON output from CSVs...")
-        for name in ("sittings", "attendance", "topics", "speeches"):
+        for name in tables:
             csv_path = os.path.join(args.output, f"{name}.csv")
             if os.path.exists(csv_path):
-                df = pd.read_csv(csv_path)
+                df = pd.read_csv(csv_path, keep_default_na=False)
                 with open(os.path.join(args.output, f"{name}.json"), "w") as f:
                     json.dump(df.to_dict(orient="records"), f, indent=2)
         if args.fmt == "json":
-            for name in ("sittings", "attendance", "topics", "speeches"):
+            for name in tables:
                 p = os.path.join(args.output, f"{name}.csv")
                 if os.path.exists(p):
                     os.remove(p)
 
+    if failed:
+        sys.exit("Incomplete dates: " + ", ".join(failed))
     print(f"\nDone! Output in {args.output}/")

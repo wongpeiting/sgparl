@@ -1,22 +1,24 @@
 import re
 
-import nltk
 import pandas as pd
+from functools import lru_cache
+import warnings
 
 
-_nltk_ready = False
-
-
-def _ensure_nltk_data():
-    """Download punkt tokenizer if not already present (checked once per process)."""
-    global _nltk_ready
-    if _nltk_ready:
-        return
+@lru_cache(maxsize=1)
+def _word_tokenizer():
+    """Keep text extraction independent of network access and optional corpora."""
     try:
-        nltk.data.find("tokenizers/punkt_tab")
+        import nltk
+    except ImportError:
+        warnings.warn("NLTK unavailable. Syllable estimates use regex tokenisation.")
+        return re.compile(r"\w+|[^\w\s]").findall
+    try:
+        nltk.word_tokenize("Test.")
     except LookupError:
-        nltk.download("punkt_tab", quiet=True)
-    _nltk_ready = True
+        warnings.warn("No Punkt data. Syllable estimates use the NLTK line tokenizer.")
+        return lambda text: nltk.word_tokenize(text, preserve_line=True)
+    return nltk.word_tokenize
 
 
 # All recognised title/rank prefixes, shared across both regex paths.
@@ -48,7 +50,9 @@ def get_mp_name(x):
     # Normalise whitespace and strip military [NS] flag
     x = re.sub(r'[\r\n]+', ' ', x).strip()
     x = re.sub(r'\s+', ' ', x)
-    x = re.sub(r'\s*\[NS\]\s*', ' ', x).strip()
+    x = re.sub(r'\s*(?:\[NS\]|\(NS\))\s*', ' ', x).strip()
+    # Multiple titles belong to one label, including inside an office title.
+    x = re.sub(r'\b(?:Assoc\.?\s*Prof\.?|Er|Prof\.?)\s+(?=Dr\s)', '', x)
 
     # Speaker/Deputy Speaker in the Chair — not a named MP
     if re.search(r"\[.*Speaker.*in the Chair\]", x, re.IGNORECASE):
@@ -63,7 +67,7 @@ def get_mp_name(x):
 
     # Strip leading "The Minister for...(Mr Name)" — extract name from parens
     paren_match = re.search(
-        r"\((?:" + _PREFIXES + r")\s+([^)]+)\)", x
+        r"\((?:" + _PREFIXES + r")\s+([^()]+)(?:\([^()]*\))?\)", x
     )
     if paren_match:
         name = paren_match.group(1).strip()
@@ -74,7 +78,7 @@ def get_mp_name(x):
     # Direct "Mr Name" format — match name including periods (for initials)
     # and apostrophes (for names like Ch'ng)
     match = re.search(
-        r"(?:" + _PREFIXES + r")\s+([\w\s.'\u2019-]+)", x
+        r"(?<!\w)(?:" + _PREFIXES + r")\s+([\w\s.'\u2019-]+)", x
     )
     if match:
         name = match.group(1).strip()
@@ -121,8 +125,7 @@ def count_syllables(word):
 
 def calc_number_of_syllables(text):
     """Calculate total syllables in a text string."""
-    _ensure_nltk_data()
-    words = nltk.word_tokenize(text)
+    words = _word_tokenizer()(text)
     return sum(count_syllables(word) for word in words)
 
 

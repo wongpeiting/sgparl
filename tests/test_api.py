@@ -1,6 +1,9 @@
 # tests/test_api.py
 from unittest.mock import patch
 
+import pytest
+
+from sgparl import api
 from sgparl.api import (
     fetch,
     check_sitting,
@@ -8,7 +11,13 @@ from sgparl.api import (
     _solr_daterange,
     _section_type,
     NoSittingError,
+    IncompleteSittingError,
 )
+
+
+@pytest.fixture(autouse=True)
+def no_delays(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
 
 
 class TestDateConversion:
@@ -68,6 +77,7 @@ class TestFetch:
         assert result["attendanceList"] == []
         assert len(result["takesSectionVOList"]) == 1
         topic = result["takesSectionVOList"][0]
+        assert topic["reportId"] == "bill-1"
         assert topic["sectionType"] == "BI"
         assert "<strong>" in topic["content"]
 
@@ -88,3 +98,100 @@ class TestCheckSitting:
     def test_false_on_error(self):
         with patch("sgparl.api._post", side_effect=RuntimeError("boom")):
             assert check_sitting("2024-05-07") is False
+
+
+class TestIncompleteSitting:
+    @pytest.mark.parametrize("bad_search", [
+        None, {"error": "unavailable"}, [{"reportId": "budget-1#"}],
+        [{"reportId": "budget-1#", "maxResult": "unavailable"}],
+    ])
+    def test_missing_or_unusable_total_is_retryable(self, bad_search):
+        with patch("sgparl.api._post", return_value=bad_search):
+            with pytest.raises(IncompleteSittingError, match="2024-05-07"):
+                fetch("2024-05-07")
+
+    def test_failed_probes_do_not_mean_no_sitting(self):
+        with patch("sgparl.api._post", side_effect=TimeoutError("unavailable")):
+            with pytest.raises(IncompleteSittingError):
+                fetch("2024-05-07")
+
+    @pytest.mark.parametrize("empty", [[], {}, {"maxResult": "0"}])
+    def test_confirmed_empty_search_is_no_sitting(self, empty):
+        with patch("sgparl.api._post", return_value=empty):
+            with pytest.raises(NoSittingError):
+                fetch("2024-05-07")
+
+    def test_largest_total_remains_binding_after_repeated_duplicates(self, monkeypatch):
+        monkeypatch.setattr(api, "NO_GAIN_LIMIT", 1)
+        probes = iter([1, 2, 1])
+
+        def post(endpoint, payload):
+            return [{"reportId": "budget-1#", "maxResult": next(probes, 1)}]
+
+        with patch("sgparl.api._post", side_effect=post), patch("sgparl.api._fetch_topic") as topic:
+            with pytest.raises(IncompleteSittingError, match="1 of 2"):
+                fetch("2024-05-07")
+            topic.assert_not_called()
+
+    def test_positive_total_without_rows_is_not_no_sitting(self):
+        with patch("sgparl.api._post", return_value={"maxResult": "2"}):
+            with pytest.raises(IncompleteSittingError, match="0 of 2"):
+                fetch("2024-05-07")
+
+    def test_retry_recovers_a_page_and_keeps_canonical_ids(self, monkeypatch):
+        monkeypatch.setattr(api, "PAGE_SIZE", 1)
+        attempts = 0
+
+        def post(endpoint, payload):
+            nonlocal attempts
+            if endpoint == "getHansardTopic":
+                return _fake_post(endpoint, payload)
+            if payload["startIndex"] == "1":
+                attempts += 1
+                if attempts == 1:
+                    raise TimeoutError("missing page")
+                return {"0": {"reportId": "bill-1", "maxResult": 2}}
+            return {"maxResult": "2", "0": {"reportId": "bill-2#"}}
+
+        with patch("sgparl.api._post", side_effect=post):
+            result = fetch("2024-05-07")
+        assert attempts == 2
+        assert [r["reportId"] for r in result["takesSectionVOList"]] == ["bill-1", "bill-2"]
+
+    def test_union_can_exceed_reported_total(self):
+        ids = iter(["bill-2#", "bill-1#", "bill-1"])
+
+        def post(endpoint, payload):
+            if endpoint == "searchResult":
+                return [{"reportId": next(ids), "maxResult": 1}]
+            return _fake_post(endpoint, payload)
+
+        with patch("sgparl.api._post", side_effect=post):
+            assert len(fetch("2024-05-07")["takesSectionVOList"]) == 2
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    @pytest.mark.parametrize("bad_topic", [
+        None, {}, {"resultHTML": {}}, {"resultHTML": []},
+        {"resultHTML": {"title": "Budget", "content": None}},
+        {"resultHTML": {"content": "  "}},
+        {"resultHTML": {"content": "<p>&nbsp;<br></p>"}},
+        TimeoutError("download failed"),
+    ])
+    def test_failed_topic_never_uses_search_snippet(self, monkeypatch, workers, bad_topic):
+        monkeypatch.setattr(api, "WORKERS", workers)
+
+        def post(endpoint, payload):
+            if endpoint == "searchResult":
+                return [
+                    {"reportId": "bill-1#", "maxResult": 2},
+                    {"reportId": "budget-2#", "content": "truncated search text"},
+                ]
+            if payload["id"] == "budget-2":
+                if isinstance(bad_topic, Exception):
+                    raise bad_topic
+                return bad_topic
+            return _fake_post(endpoint, payload)
+
+        with patch("sgparl.api._post", side_effect=post):
+            with pytest.raises(IncompleteSittingError, match="budget-2"):
+                fetch("2024-05-07")

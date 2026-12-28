@@ -4,8 +4,8 @@ Scrape pre-2012 Singapore Parliament data using getHansardReport.
 This endpoint returns the full sitting report as raw HTML in htmlFullContent,
 including all topics and the attendance list.
 
-Uses HTML comments (<!-- MP_NAME:Name -->) as primary speaker source (works
-across all decades), with bold tags as fallback for older documents.
+Reads speaker comments (<!-- MP_NAME:Name --> or <!-- Mr Name -->) and
+printed speaker labels in document order, including mixed-format topics.
 
 Output: data/all/pre2012_v2/
   speeches.csv, topics.csv, attendance.csv, sittings.csv
@@ -22,10 +22,10 @@ from pathlib import Path
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 from sgparl.utils import (
-    get_mp_name, count_words_and_characters,
+    _PREFIXES, get_mp_name, count_words_and_characters,
     calc_number_of_sentences, calc_number_of_syllables,
 )
 
@@ -97,16 +97,107 @@ def parse_sitting_metadata(html):
     }
 
 
+_SPEAKER = re.compile(
+    rf"(?:{_PREFIXES})\.?\s+(?:\(NS\)\s+)?[\w.'’/ \[\]‐‑-]+(?:\s*\([^:]*\))?"
+    r"|The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary|Chairman|Speaker)"
+    r"\b[^:]*",
+    re.IGNORECASE,
+)
+_PROCEDURE = re.compile(
+    r"Question (?:proposed|put(?: and (?:agreed to|negatived))?)"
+    r"|Amendment,? by leave,? withdrawn"
+    r"|The sum of .+ ordered to stand part of the .+ Estimates"
+    r"|(?:Sitting|House) (?:suspended|resumed|adjourned).*"
+    r"|Adjourned accordingly at .+|Order for .+ reading read|proc text",
+    re.IGNORECASE,
+)
+
+
+def _events(node):
+    """Yield speaker markers, text and paragraph boundaries, including bare HTML."""
+    if isinstance(node, Comment):
+        name = re.sub(r"^MP_NAME\s*:\s*", "", node.strip(), flags=re.I)
+        name = " ".join(name.rstrip(":").split())
+        if _SPEAKER.fullmatch(name):
+            yield "comment", name
+        return
+    if isinstance(node, NavigableString):
+        yield "text", str(node)
+        return
+    if node.name in ("script", "style"):
+        return
+    if node.name in ("b", "strong"):
+        printed = " ".join(node.get_text(" ", strip=True).split())
+        name = printed.rstrip(":").strip()
+        if _SPEAKER.fullmatch(name):
+            sibling = node.next_sibling
+            if isinstance(sibling, NavigableString) and sibling.lstrip().startswith(":"):
+                printed = name + ":"
+            yield "bold", printed
+            return
+    block = node.name in ("body", "p", "div", "br", "li", "tr")
+    if block:
+        yield "break", ""
+    for child in node.children:
+        yield from _events(child)
+    if block:
+        yield "break", ""
+
+
+def _legacy_turns(body):
+    """Keep comment attribution alongside printed labels, including mid-topic changes."""
+    speaker = None
+    parts = []
+    paragraph = []
+    for kind, value in _events(body):
+        if kind == "text":
+            paragraph.append(value)
+            continue
+        if kind == "bold" and not value.endswith(":") and "".join(paragraph).strip():
+            # An emphasised mention inside a sentence is not a speaker change.
+            paragraph.append(value)
+            continue
+        line = " ".join("".join(paragraph).split())
+        paragraph.clear()
+        line = re.sub(r"\bColumn:\s*\d+\b", "", line, flags=re.I).strip()
+        if speaker and not parts:
+            # The printed name or just the constituency can be outside the tag.
+            line = re.sub(
+                rf"^(?:{re.escape(speaker)})?\s*(?:\((?!in\s)[^()]+\))?\s*:\s*",
+                "", line, flags=re.I,
+            )
+        if _PROCEDURE.fullmatch(line.strip("[](). ")):
+            if parts:
+                yield speaker, " ".join(parts)
+            speaker, parts = None, []
+        elif speaker and line:
+            parts.append(line)
+        if kind == "break":
+            continue
+        name = value.rstrip(":").strip()
+        if speaker and not parts and kind == "bold" and (
+            name.casefold().split(" (")[0] == speaker.casefold().split(" (")[0]
+            or get_mp_name(name) == get_mp_name(speaker) != ""
+        ):
+            # A printed duplicate may add a constituency or office.
+            continue
+        if parts:
+            yield speaker, " ".join(parts)
+        speaker, parts = name, []
+    if parts:
+        yield speaker, " ".join(parts)
+
+
 def parse_topics_and_speeches(html, date):
     """Parse all topics and speeches from the full report HTML."""
-    blocks = html.split("<html>")
+    blocks = re.split(r"<html\b[^>]*>", html, flags=re.I)
 
     all_topics = []
     all_speeches = []
     topic_order = 0
 
     for block in blocks:
-        if len(block) < 100:
+        if not block.strip():
             continue
 
         block_html = "<html>" + block
@@ -121,7 +212,10 @@ def parse_topics_and_speeches(html, date):
             body = soup.find("body")
             if not body:
                 continue
-            bold_tags = [b.get_text(strip=True) for b in body.find_all("b") if len(b.get_text(strip=True)) > 5]
+            bold_tags = [
+                b.get_text(strip=True) for b in body.find_all(["b", "strong"])
+                if len(b.get_text(strip=True)) > 5
+            ]
             if not bold_tags:
                 continue
             title = bold_tags[0] if bold_tags else "Unknown"
@@ -158,47 +252,10 @@ def parse_topics_and_speeches(html, date):
         if not body:
             continue
 
-        body_html = str(body)
-
-        # Strategy: use HTML comments as primary speaker source (works all eras),
-        # fall back to bold tags for blocks without comments.
-        # Pre-2005 format: <!-- Speaker Name -->
-        # Post-2005 format: <!-- MP_NAME:Speaker Name -->
-        comment_pattern = re.compile(
-            r'<!--\s*(?:MP_NAME:)?\s*'
-            r'((?:The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary)[^-]{5,120}|'
-            r'(?:Mr|Mrs|Ms|Mdm|Dr|Prof|Er|BG|Madam|Encik|Inche|Tun|Haji|Maj|Assoc)[^-]{3,80}|'
-            r'Mr Speaker))'
-            r'\s*-->'
-        )
-        bold_pattern = re.compile(
-            r"<b>((?:The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary)[^<]{5,80}|"
-            r"(?:Mr|Mrs|Ms|Mdm|Dr|Prof|Er|BG|Madam|Encik|Tun|Haji|Maj|Assoc)\s*\.?\s*"
-            r"[\w\s.'\u2019-]{3,60}(?:\([^)]+\))?))\s*:?\s*</b>",
-            re.IGNORECASE,
-        )
-
-        # Try comments first; if none found, fall back to bold tags
-        comment_splits = list(comment_pattern.finditer(body_html))
-        bold_splits = list(bold_pattern.finditer(body_html))
-        splits = comment_splits if comment_splits else bold_splits
-
-        for i, match in enumerate(splits):
-            speaker_raw = match.group(1).strip().rstrip(":")
-            if not speaker_raw:
-                continue
-            start = match.end()
-            end = splits[i + 1].start() if i + 1 < len(splits) else len(body_html)
-            segment = body_html[start:end]
-
-            segment_text = BeautifulSoup(segment, "html.parser").get_text(" ", strip=True)
-            segment_text = re.sub(r"\s+", " ", segment_text).strip()
-            segment_text = re.sub(r"Column:\s*\d+", "", segment_text).strip()
-
-            if len(segment_text) < 3:
-                continue
-
-            parsed_name = get_mp_name(speaker_raw)
+        for i, (speaker_raw, segment_text) in enumerate(_legacy_turns(body)):
+            # Keep the original typography in the source column. The shared
+            # name parser expects ASCII hyphens, including in old scans.
+            parsed_name = get_mp_name(re.sub("[‐‑]", "-", speaker_raw))
             wc = count_words_and_characters(segment_text)
 
             all_speeches.append({

@@ -20,13 +20,14 @@ endpoints and are returned best-effort:
   * the sitting's roll-call attendance list (returned empty -> attendance.csv is
     empty for post-2012; correct it later from speech activity if needed);
   * the sitting start time (unknown -> sittings.csv datetime/duration are blank).
-Speech content -- the thing that actually matters -- is fully recovered.
+Missing reports or topic bodies raise IncompleteSittingError before export.
 """
 import datetime
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
+from bs4 import BeautifulSoup
 
 
 BASE = "https://sprs.parl.gov.sg/search"
@@ -68,6 +69,10 @@ _session.headers.update(HEADERS)
 class NoSittingError(Exception):
     """Raised when the API returns no reports for a given date."""
     pass
+
+
+class IncompleteSittingError(RuntimeError):
+    """The API did not return a complete sitting. Leave this date retryable."""
 
 
 def _to_ddmmyyyy(date_str):
@@ -178,38 +183,55 @@ def _search_reports(date_str):
     seen = {}
     max_result = 0
 
+    def collect(start):
+        nonlocal max_result
+        payload = _post_safe("searchResult", _search_body(date_str, start))
+        if not isinstance(payload, (list, dict)):
+            return False
+        rows = _as_list(payload)
+        # Some responses put the total on a row, others may supply it on
+        # the envelope. Never allow a smaller replica to lower our target.
+        valid = not payload
+        for row in ([payload] if isinstance(payload, dict) else []) + rows:
+            if not isinstance(row, dict):
+                continue
+            total = str(row.get("maxResult", "")).strip()
+            if total.isdecimal():
+                max_result = max(max_result, int(total))
+                valid = True
+            report_id = row.get("reportId")
+            if isinstance(report_id, str) and report_id.rstrip("#").strip():
+                seen.setdefault(report_id.rstrip("#"), row)
+                valid = True
+        return valid
+
     # (1) Probe the reported total a few times; nodes disagree, take the max.
+    valid_probes = 0
     for _ in range(3):
-        rows = [r for r in _as_list(_post_safe("searchResult", _search_body(date_str, 0)))
-                if r.get("reportId")]
-        if rows:
-            max_result = max(max_result, int(rows[0].get("maxResult") or 0))
-            for r in rows:
-                seen.setdefault(r["reportId"].rstrip("#"), r)
+        valid_probes += collect(0)
         time.sleep(REQUEST_PAUSE)
 
     if not max_result:
+        if seen or valid_probes < 3:
+            raise IncompleteSittingError(
+                f"Cannot establish searchResult total for {date_str} "
+                f"({len(seen)} report IDs, {valid_probes}/3 valid probes)"
+            )
         return seen, 0
 
     # (2) Sweep enough pages to cover the larger node, with one buffer page.
     # Page fetches are best-effort: a transient 500 just drops that page, and a
     # later sweep re-fetches it, rather than aborting the whole sitting.
-    last_start = max_result + PAGE_SIZE
     no_gain = 0
     for _ in range(MAX_SWEEPS):
         if len(seen) >= max_result:
             break
         before = len(seen)
-        for start in range(0, last_start + 1, PAGE_SIZE):
-            rows = [r for r in _as_list(_post_safe("searchResult", _search_body(date_str, start)))
-                    if r.get("reportId")]
-            if not rows:
-                continue
-            max_result = max(max_result, int(rows[0].get("maxResult") or 0))
-            for r in rows:
-                seen.setdefault(r["reportId"].rstrip("#"), r)
+        old_target = max_result
+        for start in range(0, old_target + PAGE_SIZE + 1, PAGE_SIZE):
+            collect(start)
             time.sleep(REQUEST_PAUSE)
-        no_gain = no_gain + 1 if len(seen) == before else 0
+        no_gain = no_gain + 1 if len(seen) == before and max_result == old_target else 0
         if no_gain >= NO_GAIN_LIMIT:
             break
     return seen, max_result
@@ -219,9 +241,10 @@ def _fetch_topic(report_id):
     """Fetch one report's content + metadata. Returns the resultHTML dict,
     or None if the API could not be reached after retries."""
     data = _post_safe("getHansardTopic", {"id": report_id.rstrip("#")})
-    if data is None:
+    if not isinstance(data, dict):
         return None
-    return data.get("resultHTML") or {}
+    topic = data.get("resultHTML")
+    return topic if isinstance(topic, dict) else None
 
 
 def _build_metadata(topic_meta, date_str):
@@ -266,19 +289,21 @@ def fetch(date):
     """Fetch a sitting (YYYY-MM-DD) and return old-shape data for parse.py.
 
     Returns {"metadata": ..., "attendanceList": [...], "takesSectionVOList": [...]}.
-    Raises NoSittingError if the date has no reports.
+    Raises NoSittingError if the date has no reports. IncompleteSittingError
+    keeps an uncertain or partial date out of the CLI's completed-date list.
     """
     print(f"Enumerating reports: {date}")
     reports, max_result = _search_reports(date)
+    if len(reports) < max_result:
+        raise IncompleteSittingError(
+            f"Collected {len(reports)} of {max_result} reports for {date}"
+        )
     if not reports:
         raise NoSittingError(f"No sitting found for {date}")
 
     report_ids = sorted(reports, key=_report_sort_key)
     print(f"  {len(report_ids)} report(s) found"
           + (f" (maxResult={max_result})" if max_result else ""))
-    if max_result and len(report_ids) < max_result:
-        print(f"  WARNING: collected {len(report_ids)} of {max_result} reports "
-              f"for {date} -- some may be missing (API pagination is flaky).")
 
     # Download each report's content. This is the bulk of the work, so it can be
     # parallelised (WORKERS, set via the CLI). Results are re-ordered to match
@@ -294,13 +319,18 @@ def fetch(date):
 
     takes = []
     metadata = None
-    failures = 0
+    failures = []
     for report_id, topic_meta in zip(report_ids, topic_metas):
-        if topic_meta is None:
-            failures += 1
-            topic_meta = {}
-        content = topic_meta.get("content") or reports[report_id].get("content") or ""
+        # Search results can contain abbreviated snippets. Only the full-topic
+        # endpoint is evidence of a body. Quarantine even metadata-only records
+        # until a legitimate bodyless report type can be identified reliably.
+        content = topic_meta.get("content") if topic_meta else None
+        if (not isinstance(content, str) or not content.strip()
+                or not BeautifulSoup(content, "html.parser").get_text(strip=True)):
+            failures.append(report_id)
+            continue
         takes.append({
+            "reportId": report_id,
             "title": (topic_meta.get("title")
                       or reports[report_id].get("title") or "").strip(),
             "sectionType": _section_type(report_id),
@@ -310,7 +340,9 @@ def fetch(date):
             metadata = _build_metadata(topic_meta, date)
 
     if failures:
-        print(f"  WARNING: {failures} report(s) failed to download for {date}.")
+        raise IncompleteSittingError(
+            f"Missing or empty full report content for {date}: {', '.join(failures)}"
+        )
 
     if metadata is None:
         # No report yielded usable metadata; fall back to the date alone.

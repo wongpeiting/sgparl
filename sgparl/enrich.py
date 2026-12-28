@@ -8,6 +8,8 @@ based on date, and flags speeches made in an appointment capacity.
 import re
 import pandas as pd
 
+from sgparl.transcript import _CHAIR, _GROUP
+
 
 # --- Role-to-name mappings by date ---
 
@@ -110,17 +112,11 @@ def resolve_role_titles(df):
     if 'is_chairing' not in df.columns:
         df['is_chairing'] = False
     chairing_mask = df['member_name_original'].str.contains(
-        r'\[Deputy Speaker.*in the Chair\]|\[Speaker.*in the Chair\]'
-        r'|^Deputy Speaker\b|^The (?:Deputy )?Chairman\s*:?\s*$',
+        r'\[(?:Deputy )?Speaker.*in the Chair\]',
         case=False, na=False, regex=True,
-    )
+    ) | df['member_name_original'].str.rstrip(' :').str.fullmatch(_CHAIR, na=False)
     df.loc[chairing_mask, 'is_chairing'] = True
-
-    # Chairman speeches are also appointment-capacity
-    chairman_mask = df['member_name_original'].str.match(
-        r'^The (?:Deputy )?Chairman\s*:?\s*$', na=False
-    )
-    df.loc[chairman_mask, 'is_appointment'] = True
+    df.loc[chairing_mask, 'is_appointment'] = True
 
     # --- Speaker (when "Mr Speaker" is the speaker, not the addressee) ---
     # "Speaker" as member_name is already handled — these are procedural.
@@ -134,12 +130,13 @@ def resolve_role_titles(df):
     # "ADJOURNMENT", "(Motion)", "(Business Motion)" = procedural markers
     # that the HTML parser picked up as speeches.
     noise_mask = df['member_name_original'].str.match(
-        r'^(An |Some )?[Hh]on\.?\s*Members?$|^ADJOURNMENT|^\(.*\)$|^ASSENTS TO'
+        r'^ADJOURNMENT|^\(.*\)$|^ASSENTS TO'
         r'|^ANNUAL BUDGET|^SUPPLY BILL|^ORDER OF BUSINESS'
         r'|^BILLS?\s*$|^MOTIONS?\s*$|^PAPERS?\s*$|^DRAFT |^PROFESSIONAL '
         r'|^Vernacular Speeches$',
         na=False,
     )
+    noise_mask |= df['member_name_original'].str.fullmatch(_GROUP, na=False)
     # Also flag all-caps entries with 2+ words as noise (bill/section titles
     # like "HEALTHCARE SERVICES BILL", "ROAD TRAFFIC (AMENDMENT) BILL")
     allcaps_mask = df['member_name_original'].str.match(
@@ -153,7 +150,7 @@ def resolve_role_titles(df):
             (df['member_name_original'].fillna('') == '') &
             (df['member_name'].fillna('') == '') &
             df['text'].str.match(
-                r'^\[?\(?|^"to |^The following|^The President|^Resolved|^Order for',
+                r'^\[?\(proc text\)|^"to |^The following|^The President|^Resolved|^Order for',
                 na=False,
             )
         )

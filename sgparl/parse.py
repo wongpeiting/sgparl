@@ -1,4 +1,5 @@
 # sgparl/parse.py
+import hashlib
 import re
 from datetime import datetime
 
@@ -7,11 +8,11 @@ import pandas as pd
 
 from sgparl.utils import (
     get_mp_name,
-    count_syllables,
     calc_number_of_syllables,
     calc_number_of_sentences,
     count_words_and_characters,
 )
+from sgparl.transcript import iter_events
 
 
 # --- Sittings ---
@@ -105,157 +106,64 @@ def parse_topics(date, topics_list):
     )
 
 
-# --- Speeches ---
+# --- Speeches and source events ---
+
+_SPEECH_COLUMNS = [
+    "date", "speech_id", "topic_id", "speech_order", "member_name_original",
+    "member_name", "text", "num_words", "num_characters", "num_sentences", "num_syllables",
+]
+_EVENT_COLUMNS = [
+    "date", "topic_id", "report_id", "source_sha256", "event_order", "kind",
+    "heading", "member_name_original", "attribution", "language", "text", "speech_id",
+    "source_text",
+]
+
+
+def _grouped(events):
+    """Return a labelled text stream. Group numbers are local to one report."""
+    grouped = {}
+    for event in events:
+        if event.group:
+            grouped.setdefault(event.group, (event.speaker, []))[1].append(event.text)
+    for group, (speaker, parts) in grouped.items():
+        yield group, speaker, " ".join(parts)
 
 
 def _process_content(soup):
-    """Extract speakers and texts from BeautifulSoup-parsed HTML content.
-
-    Ported from transform/speeches.py:process_content.
-    """
-    speakers = []
-    texts = []
-
-    for index, p in enumerate(soup.find_all("p")):
-        try:
-            if p.strong:
-                strong_text = str(p.strong.text).strip()
-                if (strong_text == "" or len(strong_text) < 3) and speakers:
-                    speaker = speakers[-1]
-                else:
-                    speaker = strong_text
-                text = str(p.find("strong").next_sibling)
-                spans = p.find_all("span")
-                if spans:
-                    text = text + " " + " ".join(s.get_text() for s in spans)
-            else:
-                if speakers:
-                    speaker = speakers[-1]
-                else:
-                    speaker = ""
-                text = str(p.text)
-
-            # Strip leading colon (speaker-name separator) but preserve
-            # colons in text content (times like "1:20 pm", ratios, etc.)
-            text = (text.strip()
-                    .replace("\xa0", " ")
-                    .replace("\t", " "))
-            text = text.lstrip(":").strip()
-
-            speakers.append(speaker)
-            texts.append(text)
-        except AttributeError as e:
-            print(f"  Warning: parse error at paragraph {index} (no speaker tag): {e}")
-
-    # Combine consecutive texts by same speaker.
-    # Exception: oral questions start with "asked" / "to ask" — these are
-    # separate speeches even when the same MP asks multiple questions.
-    revised_speakers = []
-    revised_texts = []
-    last_speaker = None
-
-    for index in range(len(speakers)):
-        if (
-            last_speaker == speakers[index]
-            and not texts[index].strip().lower().startswith("asked")
-            and "to ask" not in texts[index].strip().lower()[:10]
-        ):
-            revised_texts[-1] += " " + texts[index]
-        else:
-            revised_speakers.append(speakers[index])
-            revised_texts.append(texts[index])
-            last_speaker = speakers[index]
-
-    return revised_speakers, revised_texts
+    """Compatibility helper for the HTML parser's list-based callers."""
+    pairs = list(_grouped(iter_events(soup)))
+    return [s for _, s, _ in pairs], [t for _, _, t in pairs]
 
 
-def _clean_rows(df):
-    """Clean speech text: strip HTML, remove boilerplate.
-
-    Ported from transform/speeches.py:clean_rows.
-    """
-    df["text"] = df["text"].apply(
-        lambda x: BeautifulSoup(x, "html.parser").get_text()
-    )
-    df["text"] = df["text"].str.replace("proc text", "", case=False)
-    df["text"] = df["text"].str.replace(r"Page  \d+", "", regex=True)
-    df["text"] = df["text"].str.replace("None", "")
-    df = df[df["text"].astype(str).str.strip() != ""]
-    return df
-
-
-def _speech_cid(row):
-    return f"{row['topic_id']}-S-{row['speech_order']:05}"
-
-
-def _parse_topic_speeches(content, topic_cid):
-    """Parse speeches from a single topic's HTML content."""
-    soup = BeautifulSoup(content, "html.parser")
-    speakers, texts = _process_content(soup)
-
-    cleaned_speakers = [get_mp_name(speaker) for speaker in speakers]
-
-    df = pd.DataFrame(
-        {
-            "date": [topic_cid[:10]] * len(speakers),
-            "topic_id": [topic_cid] * len(speakers),
-            "member_name_original": speakers,
-            "member_name": cleaned_speakers,
-            "text": texts,
-        }
-    )
-
-    if len(df) > 0:
-        df = _clean_rows(df)
-
-    return df
+def parse_debate(date, topics_list):
+    """Return (speeches, events). Only labelled speech flows into word metrics."""
+    rows, trace = [], []
+    for order, topic in enumerate(topics_list, 1):
+        content = topic.get("content") or ""
+        topic_id = _topic_cid(date, order)
+        report_id = str(topic.get("reportId") or "").rstrip("#")
+        sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        soup = BeautifulSoup(content, "html.parser")
+        budget = (report_id.startswith("budget-")
+                  or topic.get("sectionType") in {"BP", "BU"}
+                  or "committee of supply" in (topic.get("title") or "").lower())
+        events = list(iter_events(soup, budget=budget))
+        ids = {}
+        for group, speaker, text in _grouped(events):
+            seq = len(rows) + 1
+            ids[group] = f"{topic_id}-S-{seq:05d}"
+            words, chars = count_words_and_characters(text)
+            rows.append((date, ids[group], topic_id, seq, speaker, get_mp_name(speaker),
+                         text, words, chars, calc_number_of_sentences(text),
+                         calc_number_of_syllables(text)))
+        for e in events:
+            trace.append((date, topic_id, report_id, sha, e.number, e.kind, e.heading,
+                          e.speaker, e.attribution, e.language, e.text, ids.get(e.group, ""),
+                          e.source_text))
+    return (pd.DataFrame(rows, columns=_SPEECH_COLUMNS),
+            pd.DataFrame(trace, columns=_EVENT_COLUMNS))
 
 
 def parse_speeches(date, topics_list):
-    """Parse all speeches across all topics into a DataFrame."""
-    all_dfs = []
-    orders = list(range(1, len(topics_list) + 1))
-    topic_cids = [_topic_cid(date, order) for order in orders]
-
-    for index, topic in enumerate(topics_list):
-        content = topic.get("content")
-        if not content:
-            continue
-        topic_cid = topic_cids[index]
-        topic_df = _parse_topic_speeches(content, topic_cid)
-        if len(topic_df) > 0:
-            all_dfs.append(topic_df)
-
-    if not all_dfs:
-        return pd.DataFrame(
-            columns=[
-                "date", "speech_id", "topic_id", "speech_order",
-                "member_name_original", "member_name", "text",
-                "num_words", "num_characters", "num_sentences", "num_syllables",
-            ]
-        )
-
-    df = pd.concat(all_dfs, ignore_index=True)
-
-    # Add speech order and IDs
-    df["speech_order"] = list(range(1, len(df) + 1))
-    df["speech_id"] = df.apply(_speech_cid, axis=1)
-
-    # Add text metrics
-    df["num_sentences"] = df["text"].apply(calc_number_of_sentences)
-    df["num_syllables"] = df["text"].apply(calc_number_of_syllables)
-    wc = df["text"].apply(
-        lambda t: pd.Series(
-            count_words_and_characters(t), index=["num_words", "num_characters"]
-        )
-    )
-    df = pd.concat([df, wc], axis=1)
-
-    # Final column order
-    return df[
-        [
-            "date", "speech_id", "topic_id", "speech_order",
-            "member_name_original", "member_name", "text",
-            "num_words", "num_characters", "num_sentences", "num_syllables",
-        ]
-    ]
+    """Return the existing speech table. For source evidence use parse_debate."""
+    return parse_debate(date, topics_list)[0]
