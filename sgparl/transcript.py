@@ -22,6 +22,9 @@ _ROLE = re.compile(
     r"^(?:The\s+)?(?:(?:Acting|Senior|Second|Deputy|Coordinating|Prime|Chief|First)\s+)*"
     r"(?:Minister|Parliamentary Secretary|Leader of (?:the House|the Opposition)|"
     r"Attorney-General|Clerk|President|Chairman|Speaker)\b", re.I)
+_NAMED_OFFICE = re.compile(
+    rf"The (?:(?:Deputy )?Government Whip|(?:Senior )?Parliamentary Secretaries to the Ministers [^:()]+)"
+    rf" \((?:{_PREFIXES}) [^:()]+\)", re.I)
 _GROUP = re.compile(r"(?:(?:An|Some|Several)\s+)?Hon(?:ourable|\.)?\s+Members?", re.I)
 _TIME = re.compile(r"\d{1,2}[.:]\d{2}\s*[ap]\.?m\.?|12(?:[.:]00)?\s*noon", re.I)
 _JOINT_MOTION = re.compile(
@@ -46,6 +49,8 @@ _IN_TEXT = re.compile(
     r"stated|mentioned|proposed|explained|wrote|pointed|added|announced|suggested|"
     r"shared|should|would)\b", re.I)
 _LANGUAGE = re.compile(r"^\(In (Mandarin|Malay|Tamil|English|Chinese)\)\s*:?\s*", re.I)
+_BOTH_CUTS = re.compile(
+    rf"^((?:{_PREFIXES}) [^,]+), you have two cuts\. Can you take both together\?$", re.I)
 _LIST = re.compile(r"^\s*(?:\d{1,4}[.)]?\s*)?")
 _CUT_MOTION = re.compile(
     r'^(?:Thank you, (?:Mr |Mdm )?Chair(?:man|person)?\. )?'
@@ -160,7 +165,7 @@ def _blocks(root):
 
 def _is_label(value):
     return bool(value and len(value) <= 240 and (
-        _CHAIR.fullmatch(value) or _ROLE.match(value)
+        _CHAIR.fullmatch(value) or _ROLE.match(value) or _NAMED_OFFICE.fullmatch(value)
         or _PERSON.match(value) or _GROUP.fullmatch(value)))
 
 
@@ -208,6 +213,24 @@ class Event:
     group: int = 0
 
 
+def _return_to_member(request, reply, following):
+    """Require evidence on both sides of a brief, explicitly labelled chair turn."""
+    language = _LANGUAGE.match(following)
+    if language:
+        if (re.fullmatch(r"(?:Yes, please|Please do)\.", reply, re.I)
+                and re.search(r"\b(?:continue(?: my speech)?|say a few words) in "
+                              + language[1] + r"(?:, please)?[.?]$", request, re.I)):
+            return True
+        # A handout query can interrupt a multilingual speech. The
+        # resumed text addresses the chair and refers to the same table.
+        if (re.search(r"\bfor you to proceed with your speech\?$", reply, re.I)
+                and re.search(r"\bChairman, this table\b", following, re.I)):
+            return True
+    return bool(re.search(r"\bmay I display (?:some )?slides\b.*\?$", request, re.I)
+                and re.fullmatch(r"Yes, please\. \[Slides were shown to hon Members\.[^]]*\]", reply, re.I)
+                and re.match(r"^First, look at\b", following, re.I))
+
+
 def iter_events(soup, *, budget=False):
     """Visit visible blocks in source order. State never crosses report boundaries."""
     current = heading = language = ""
@@ -216,7 +239,12 @@ def iter_events(soup, *, budget=False):
     after_heading = False
     introduced = ""
     multiple = False
+    previous_speech = resume = None
+    paired_member = ""
     for n, tag, runs in _blocks(soup):
+        # A boundary, intervening event or new label cancels a return.
+        prior, candidate = previous_speech, resume
+        previous_speech = resume = None
         raw = _space("".join(t[0] for t in runs))
         emphasis = all(b or i or not _space(s) for s, b, i in runs)
         label, body, attribution = _label(runs, raw)
@@ -258,6 +286,7 @@ def iter_events(soup, *, budget=False):
         elif label or _PROCEDURE.match(raw) or _HEAD.match(raw):
             introduced = ""
         if not label and _PROCEDURE.match(raw):
+            paired_member = ""
             if _JOINT_MOTION.fullmatch(raw):
                 # A footnote credits another mover, who has not taken the floor.
                 yield Event(n, raw, "note", raw, heading=heading)
@@ -279,7 +308,13 @@ def iter_events(soup, *, budget=False):
             # One COS turn can span several subject headings. Distinguish
             # this weaker inference from a printed label. A new head, major
             # section or presiding officer cannot establish a continuation.
-            after_heading = bool(budget and current and tag in {"h6", "hcHeading"}
+            # Some second headings are plain italic paragraphs. Require
+            # an explicit invitation to take two cuts together.
+            paired = bool(paired_member and tag == "p" and emphasis and current
+                          and (current + " ").casefold().startswith(paired_member.casefold() + " "))
+            if not _CHAIR.fullmatch(current) or _HEAD.match(raw):
+                paired_member = ""
+            after_heading = bool(budget and current and (tag in {"h6", "hcHeading"} or paired)
                                  and not _HEAD.match(raw) and not _CHAIR.fullmatch(current)
                                  and not _GROUP.fullmatch(current))
             if not after_heading:
@@ -287,6 +322,13 @@ def iter_events(soup, *, budget=False):
             start = True
             continue
         if label:
+            if _CHAIR.fullmatch(label):
+                invitation = budget and _BOTH_CUTS.fullmatch(body)
+                paired_member = invitation[1] if invitation else ""
+                if prior:
+                    resume = (*prior, body)
+            elif current:
+                paired_member = ""
             # Some older Hansard labels place "(In Mandarin)" before the
             # colon. Store it as language evidence, not part of the name.
             suffix = re.search(r"\s+(\(In (?:Mandarin|Malay|Tamil|English|Chinese)\))$", label, re.I)
@@ -294,7 +336,7 @@ def iter_events(soup, *, budget=False):
                 label, body = label[:suffix.start()], suffix[1] + " " + body
             # A cut heading does not name the chair's intervention or the
             # ensuing ministerial reply. The original heading event remains.
-            if budget and (_CHAIR.fullmatch(label) or re.search(
+            if budget and (_CHAIR.fullmatch(label) or _NAMED_OFFICE.fullmatch(label) or re.search(
                     r"\b(?:Minister|Parliamentary Secretary|Leader of the House)\b", label, re.I)):
                 heading = ""
             after_heading = False
@@ -306,6 +348,10 @@ def iter_events(soup, *, budget=False):
                 yield Event(n, raw, "label", raw, current, attribution, heading)
                 start = True
                 continue
+        elif (candidate and _CHAIR.fullmatch(current)
+              and _return_to_member(candidate[1], candidate[2], body)):
+            current, language, start = candidate[0], "", True
+            attribution = "resumed_after_chair"
         elif current:
             attribution = "after_heading" if after_heading else "continued"
         else:
@@ -332,4 +378,6 @@ def iter_events(soup, *, budget=False):
             kind = "interjection"
         elif label and _QUESTION.match(body):
             kind = "question"
+        if kind == "speech":
+            previous_speech = (current, body)
         yield Event(n, raw, kind, body, current, attribution, heading, language, group)

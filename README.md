@@ -142,9 +142,18 @@ Version 1 fingerprints the entire sitting and leaves `report_id` blank. Its hidd
 
 Historical `supplied_answer` events can cite a printed preface, office or matching header. These are written contributions. `signature` and `document` events can credit a signatory while keeping the signed material out of speech totals. A named `motion` event can also have a blank speech ID. A joint-motion footnote identifies other movers without giving them the floor. Unlinked `unattributed` events need review. A printed roll can also contain damaged names or missing entries.
 
+In modern reports, `resumed_after_chair` marks the first paragraph of a
+new turn inferred from the previous speaker's request, the Chair's response
+and the unlabelled words that follow. Inspect all three events together.
+Later paragraphs may say `continued`. A named Government Whip can speak
+in that capacity without the label establishing a ministerial appointment.
+
 For Committee of Supply work, check whether a member speaks under several
 subjects, shares a turn or returns for clarification. Count filed cuts from the
 Order Paper separately. A heading alone cannot establish who delivered a cut.
+Where the Chair names a member and invites two cuts together, a second
+italic paragraph heading can also lead to an `after_heading` inference.
+Two identical headings may still correspond to different filings.
 Check terse replies, quotations resembling speaker labels and unlabelled text
 against the original report before publication. Word totals measure printed
 text, including translations and written answers where present. They cannot

@@ -110,7 +110,7 @@ def resolve_role_titles(df):
 
     # --- All ministerial speeches ---
     minister_mask = df['member_name_original'].str.contains(
-        r'\b(?:Minister|Parliamentary Secretary|Leader of the House)\b',
+        r'\b(?:Minister|Parliamentary Secretar(?:y|ies)|Leader of the House)\b',
         case=False, na=False
     )
     df.loc[minister_mask, 'is_appointment'] = True

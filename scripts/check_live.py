@@ -43,10 +43,23 @@ def check(day):
     if (not speeches.speech_id.is_unique or set(speeches.speech_id) != set(events.speech_id) - {""}
             or not set(events.topic_id) <= set(frames["topics"].topic_id)):
         raise ValueError("Broken speech or topic link")
+    # An inferred return must have both a chair interruption and an earlier
+    # speech by the same person, all within the same topic.
+    resumed = events.attribution == "resumed_after_chair"
+    supported = (
+        (events.kind == "speech") & (events.kind.shift() == "chair")
+        & (events.kind.shift(2) == "speech")
+        & (events.topic_id == events.topic_id.shift(2))
+        & (events.member_name_original == events.member_name_original.shift(2))
+        & (events.speech_id != events.speech_id.shift(2))
+    )
+    if (resumed & ~supported).any():
+        raise ValueError("Unsupported return after a chair intervention")
     hashes = events.groupby("topic_id", sort=False).source_sha256.first()
     cos_checks(day, events, frames["topics"])
     digest = hashlib.sha256("\n".join(hashes).encode()).hexdigest()
     print("LIVE", json.dumps(dict(date=day, digest=digest, words=int(speeches.num_words.sum()),
+                                  resumed_after_chair=int(resumed.sum()),
                                   **{key: len(df) for key, df in frames.items()})), flush=True)
 
 
