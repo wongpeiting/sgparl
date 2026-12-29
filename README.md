@@ -163,8 +163,8 @@ establish speaking time.
 
 Use this command for **1997–2026**. It starts from the extracted
 `Hansard_1955-2026.tar.xz` with its archived reports and v3 register.
-The branch carries the historical section boundaries, credits, filing
-links and 80 item-level review decisions in [seeds/cos_history](seeds/cos_history).
+The branch carries the historical section boundaries, presenter credits,
+filing links, and item-level decisions in [seeds/cos_history](seeds/cos_history).
 Keep this archive alongside the checkout. The source reports are external.
 
 ```bash
@@ -179,8 +179,11 @@ are discarded. The core speaker, text and filing results work without it.
 | Period | Evidence and appropriate use |
 | --- | --- |
 | 1997–2026 | `COS_filings_1997-2026.csv` contains Parliament's annual amendment announcements. `COS_by_head_1997-2026.csv` counts published speech words, including replies, in 728 reviewed spans. Group by the dated portfolio. MND changed from U to T in 2002. |
-| 2007–2010 | `provisional_openings_2007-2010.csv` records first speakers under subject headings. Six additional co-presenters appear separately in `additional_presenters_2008.csv`. Coverage is incomplete. |
+| 2007–2026 | COS_presenters_2007-2026.csv lists each recorded presenter once per year with an example under every head. COS_speakers_2007-2026.csv also includes listed members without an identified cut. COS_cut_passages_2007-2026.csv contains 9,627 passages. Use passage_id to count each once. |
+| 2007–2010 | The review adds 58, 58, 56 and 61 presenters. The 2007 paper remains missing. The 2010 scan skips printed pages 5–6. The 2008 and 2009 totals each include one Head Z increase, separated from cuts in increases_2007-2009.csv. See filing_links_2008-2010.csv and missing_pages_2010.csv. |
 | 2011–2026 | `COS_cut_passages_2011-2026.csv` has 8,140 passages. Count `passage_id` once even when it links to several filings. In the speaker and member–head tables filter `status` to `recorded cut` to count presenters. |
+
+Use the history command for the reviewed credits. The raw legacy tables preserve source groupings. In particular, the 2010 contributions by Christopher de Souza and Laurence Wee share a raw speech ID. The review splits them by event boundaries. The opening-only pilot is superseded by opening_comparison_2007-2010.csv. It measures how many presenter appearances the shortcut missed.
 
 The command checks 217 saved reports, including two additional dates
 for supplementary material, and reruns both importers. It checks 319 modern

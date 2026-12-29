@@ -319,8 +319,9 @@ def enrich_filings(filings, paper_file):
 
 def build_tables(raw, register, out, seeds=SEEDS, paper_file=None):
     """Rebuild the full panel in a staging directory from the two fresh imports."""
+    from sgparl.cos_eleventh import build_early
     from sgparl.cos_tables import summarise
-    from sgparl.cos_openings import screen
+    from sgparl.cos_openings import compare_screen, screen
 
     events, sitting, speeches, present, controls, spans = read_sources(raw, seeds)
     portfolios = {}
@@ -351,5 +352,10 @@ def build_tables(raw, register, out, seeds=SEEDS, paper_file=None):
                                  label=e["member_name_original"], text=e["text"],
                                  source_sha256=e["source_sha256"]))
     write(out / "unmatched_evidence.csv", evidence)
-    summarise(passages, sections, filings, controls, register, out)
-    screen(raw, sections, events, speeches, added, out, seeds)
+    pilot = screen(raw, sections, events, speeches, added, out, seeds)
+    early, papers = build_early(events, heads, sitting, speeches, present, portfolios, out, seeds)
+    compare_screen(pilot, early, out)
+    twenty = early + passages
+    require(len(index(twenty, "passage_id")) == 9627, "Check the combined passage inventory")
+    write(out / "COS_cut_passages_2007-2026.csv", twenty)
+    summarise(twenty, sections, papers + filings, controls, register, out)

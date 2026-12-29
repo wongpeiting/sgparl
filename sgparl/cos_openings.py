@@ -1,4 +1,4 @@
-"""Provisional evidence only. A first speaker cannot represent every co-filer."""
+"""Evaluate the first-speaker shortcut against the reviewed rosters."""
 from collections import Counter
 import re
 
@@ -110,11 +110,10 @@ def screen(raw, sections, events, speeches, reviewed, out, seeds):
     require(len(selected) == 1262 and sum(r["matched"] for r in metrics) == 443
             and sum(r["missed"] for r in metrics) == 43 and not any(r["extra"] for r in metrics),
             "Historical first-speaker benchmark changed")
-    write(out / "provisional_openings_2007-2010.csv", selected)
     write(out / "opening_benchmark.csv", metrics)
 
-    # Only part of the 2008 supplement was recovered. These six speakers
-    # have independent transcript and roster support under a shared title.
+    # Regression examples from the initial 2008 sample. The full supplement
+    # is now in early_papers.csv. Never publish this subset as an add-on.
     additional = []
     openings = {(r["topic_id"], r["head"], r["heading_event"]) for r in selected}
     for r in rows(seeds / "shared_2008.csv"):
@@ -128,4 +127,20 @@ def screen(raw, sections, events, speeches, reviewed, out, seeds):
         additional.append(dict(**r, heading=events[t][int(r["heading_event"])]["text"],
                                speech_id=e["speech_id"], source_sha256=e["source_sha256"]))
     require(len(additional) == 6, "Changed shared-heading evidence")
-    write(out / "additional_presenters_2008.csv", additional)
+    return selected
+
+
+def compare_screen(selected, reviewed, out):
+    """Keep the benchmark separate from the publication roster."""
+    raw = {(r["year"], r["head"], r["name"]) for r in selected}
+    # Use the dated spelling for this comparison.
+    final = {(r["year"], r["head"], r["name"]) for r in reviewed}
+    baseline = {(y, h, "Hri Kumar Nair" if (y, n) == ("2007", "Hri Kumar") else n)
+                for y, h, n in raw}
+    require(len(baseline) == 783 and len(final) == 877 and baseline <= final,
+            "Review the 2007–10 difference against the opening screen")
+    people = {(y, n) for y, _, n in baseline}
+    records = [dict(year=y, head=h, name=n, missed_by_screen=int((y, h, n) not in baseline),
+                    missed_from_annual_list=int((y, n) not in people))
+               for y, h, n in sorted(final)]
+    write(out / "opening_comparison_2007-2010.csv", records)
