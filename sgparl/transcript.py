@@ -23,7 +23,10 @@ _ROLE = re.compile(
     r"(?:Minister|Parliamentary Secretary|Leader of (?:the House|the Opposition)|"
     r"Attorney-General|Clerk|President|Chairman|Speaker)\b", re.I)
 _GROUP = re.compile(r"(?:(?:An|Some|Several)\s+)?Hon(?:ourable|\.)?\s+Members?", re.I)
-_TIME = re.compile(r"\d{1,2}[.:]\d{2}\s*[ap]\.?m\.?", re.I)
+_TIME = re.compile(r"\d{1,2}[.:]\d{2}\s*[ap]\.?m\.?|12(?:[.:]00)?\s*noon", re.I)
+_JOINT_MOTION = re.compile(
+    r"^\[\(proc text\)\s*\*\s*The Motion (?:also (?:stood|stands) in|"
+    r"was also entered on the Order Paper under) the names? of .+?\s*\(proc text\)\]$", re.I)
 _PAGE = re.compile(r"(?:Page|Column)\s*:?\s*\d+[A-Za-z]?", re.I)
 _HEAD = re.compile(r"^Head\s+[A-Z](?:\b|\s*[-–—])", re.I)
 _PROCEDURE = re.compile(
@@ -45,8 +48,9 @@ _IN_TEXT = re.compile(
 _LANGUAGE = re.compile(r"^\(In (Mandarin|Malay|Tamil|English|Chinese)\)\s*:?\s*", re.I)
 _LIST = re.compile(r"^\s*(?:\d{1,4}[.)]?\s*)?")
 _CUT_MOTION = re.compile(
-    r'^(?:(?:Mr |Mdm |Madam )?(?:Chair(?:man|person)?|Deputy Chairman|Madam|Sir),?\s*)?'
-    r'(?:I (?:beg to )?move,?\s*)?["“]?That the total sum .*?'
+    r'^(?:Thank you, (?:Mr |Mdm )?Chair(?:man|person)?\. )?'
+    r'(?:(?:Mr |Mdm |Madam )?(?:Chair(?:man|person)?|Deputy Chairman|Madam|Sir),?\s*)?'
+    r'(?:Sir, )?(?:I (?:(?:beg|seek) to )?move,?\s*)?["“]?That the (?:total )?sum .*?'
     r'(?:be|to be) reduced by \$100[."” ]*$', re.I)
 _MOVE_ONLY = re.compile(
     r'^(?:(?:Mr |Mdm |Madam )?(?:Chair(?:man|person)?|Deputy Chairman|Madam|Sir),?\s*)?'
@@ -254,12 +258,18 @@ def iter_events(soup, *, budget=False):
         elif label or _PROCEDURE.match(raw) or _HEAD.match(raw):
             introduced = ""
         if not label and _PROCEDURE.match(raw):
+            if _JOINT_MOTION.fullmatch(raw):
+                # A footnote credits another mover, who has not taken the floor.
+                yield Event(n, raw, "note", raw, heading=heading)
+                continue
             yield Event(n, raw, "procedure", raw, heading=heading)
             if not re.match(r"^(?:\[\(proc text\)\s*)?Question proposed\b", raw, re.I):
                 current = language = heading = ""
             start = True
             continue
-        if not label and ((tag.startswith("h") and tag[1:].isdigit()) or
+        prose = tag == "h6" and (len(raw) > 160 or re.fullmatch(r'["“].+[.!?]["”]', raw))
+        continued_head = budget and re.fullmatch(r"Head [A-Z] \(cont\.?\)\s*[-–—−]", raw, re.I)
+        if not label and not prose and (continued_head or (tag.startswith("h") and tag[1:].isdigit()) or
                           (tag == "hcHeading" and len(raw) <= 150) or
                           (emphasis and len(raw) <= 220 and
                            (budget or raw.isupper()) and not raw.endswith((".", "?", "!")))):

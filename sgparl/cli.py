@@ -282,9 +282,19 @@ def append_csv(dataframes, output_dir, *, schema=None):
         raise
 
 
-def _process_one_date(date, *, with_events=False):
+def _read_capture(path):
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or data.get("error"):
+        raise IncompleteSittingError(f"Invalid sitting response in {path}")
+    return data
+
+
+def _process_one_date(date, *, with_events=False, data=None):
     """Fetch, parse and enrich a single sitting. Missing dates raise NoSittingError."""
-    data = fetch(date)
+    if data is None:
+        data = fetch(date)
+    else:
+        api.validate_full_report(date, data)
     print(f"  [{date}] Parsing...")
 
     sitting_df = parse_sittings(data["metadata"])
@@ -339,6 +349,10 @@ def main():
     parser.add_argument(
         "--output", default="data", help="Output directory (default: data)"
     )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--input-dir", type=Path, help="Read saved YYYY-MM-DD.json full sittings offline")
+    source.add_argument("--full-report", action="store_true",
+                        help="Request the full sitting in one POST, including the printed roll")
     parser.add_argument(
         "--fresh", action="store_true",
         help="Delete existing output and re-scrape from scratch "
@@ -410,8 +424,9 @@ def main():
     existing_json = any((output / f"{key}.json").exists() for key in _TABLES)
     if existing_json and not (folder / _MANIFEST).exists():
         parser.error("Unversioned JSON output exists. Use a new --output directory.")
+    schema = "modern-full-v1" if args.full_report or args.input_dir else "modern-v1"
     try:
-        done = _resume(folder, tables)
+        done = _resume(folder, tables, schema=schema)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     todo = [d for d in dates if d not in done]
@@ -424,8 +439,15 @@ def main():
     failed = []
     for date in todo:
         try:
-            dfs = _process_one_date(date, with_events=args.with_events)
-            append_csv(dfs, folder, schema="modern-v1")
+            kwargs = {}
+            if args.input_dir:
+                kwargs["data"] = _read_capture(args.input_dir / f"{date}.json")
+            elif args.full_report:
+                if date != todo[0]:
+                    api.time.sleep(api.REQUEST_PAUSE)
+                kwargs["data"] = api.fetch_full_report(date)
+            dfs = _process_one_date(date, with_events=args.with_events, **kwargs)
+            append_csv(dfs, folder, schema=schema)
             scraped += 1
             print(f"  [{date}] Done "
                   f"({len(dfs['speeches'])} speeches, {len(dfs['topics'])} topics)")

@@ -1,11 +1,9 @@
 # sgparl/api.py
 """Post-2012 Hansard scraping against the current sprs3 API.
 
-The legacy ``GET /search/getHansardReport/?sittingDate=...`` endpoint that this
-module used to call was retired when Parliament rebuilt the Hansard portal as an
-Angular SPA (the sprs3 silo). It now returns HTTP 500 for every date. The live
-site fetches data through three POST endpoints instead:
+Use JSON POST requests. The sitting endpoint requires a trailing slash.
 
+  * ``POST /search/getHansardReport/`` -- full sitting, including the roll.
   * ``POST /search/searchResult``    -- enumerate the reports for a date range.
   * ``POST /search/getHansardTopic`` -- fetch one report's full HTML content.
   * ``POST /search/fetchData``       -- filter options incl. the MP roster.
@@ -118,6 +116,15 @@ def _post(endpoint, payload):
     for attempt in range(MAX_RETRIES):
         try:
             resp = _session.post(f"{BASE}/{endpoint}", json=payload, timeout=45)
+            if endpoint == "searchResult" and resp.status_code in {200, 400, 500}:
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                if (isinstance(body, dict) and body.get("description") == "No Results Found"
+                        and body.get("errorCode") == 0 and not body.get("reportId")
+                        and not _as_list(body) and not body.get("maxResult")):
+                    return []
             # The API uses 500 both for real errors and transient hiccups.
             if resp.status_code == 500 and attempt < MAX_RETRIES - 1:
                 time.sleep(1.5 * (attempt + 1))
@@ -328,6 +335,31 @@ def check_sitting(date, *, strict=False):
         if strict:
             raise
     return False
+
+
+def validate_full_report(date, data):
+    """Validate saved and live Version 2 envelopes before writing a checkpoint."""
+    if not isinstance(data, dict) or data.get("error"):
+        raise IncompleteSittingError(f"No sitting envelope for {date}")
+    metadata = data.get("metadata")
+    sections = data.get("takesSectionVOList")
+    if (not isinstance(metadata, dict) or metadata.get("sittingDate") != _to_ddmmyyyy(date)
+            or not isinstance(data.get("attendanceList"), list)
+            or not isinstance(sections, list) or not sections):
+        raise IncompleteSittingError(f"Missing or inconsistent sitting data for {date}")
+    if data.get("writtenAnswersVOList") or data.get("writtenAnsNAVOList"):
+        raise IncompleteSittingError(f"Separate written-answer list needs review for {date}")
+    for i, section in enumerate(sections, 1):
+        content = section.get("content") if isinstance(section, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise IncompleteSittingError(f"Missing body for {date}, section {i}")
+        _validate_identity(section, date)
+    return data
+
+
+def fetch_full_report(date):
+    """Fetch a Version 2 sitting in source order with attendance and start time."""
+    return validate_full_report(date, _post("getHansardReport/", {"sittingDate": _to_ddmmyyyy(date)}))
 
 
 def fetch(date):

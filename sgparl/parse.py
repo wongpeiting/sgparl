@@ -13,6 +13,7 @@ from sgparl.utils import (
     count_words_and_characters,
 )
 from sgparl.transcript import iter_events
+from sgparl.documents import document_events
 
 
 # --- Sittings ---
@@ -144,10 +145,12 @@ def parse_debate(date, topics_list):
         report_id = str(topic.get("reportId") or "").rstrip("#")
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
         soup = BeautifulSoup(content, "html.parser")
+        title = topic.get("title") or ""
         budget = (report_id.startswith("budget-")
                   or topic.get("sectionType") in {"BP", "BU"}
-                  or "committee of supply" in (topic.get("title") or "").lower())
-        events = list(iter_events(soup, budget=budget))
+                  or "committee of supply" in title.lower()
+                  or re.match(r"^Head [A-Z]\s*[-–—(]", title, re.I) is not None)
+        events = document_events(title, list(iter_events(soup, budget=budget)))
         ids = {}
         for group, speaker, text in _grouped(events):
             seq = len(rows) + 1

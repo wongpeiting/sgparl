@@ -39,7 +39,7 @@ def fetch(tmp_path, monkeypatch):
         f"Sitting_Date,Version\n{DAY},1\n2012-03-05,1\n2012-09-10,2\n"
     )
     stub = Mock(return_value=response())
-    monkeypatch.setattr(old.requests, "get", stub)
+    monkeypatch.setattr(old.requests, "post", stub)
     monkeypatch.setattr(old.time, "sleep", lambda _: None)
     return stub
 
@@ -86,8 +86,10 @@ def test_bad_responses_never_checkpoint_and_retry(fetch, html, status):
 def test_version_one_range_uses_late_sittings_only(fetch):
     fetch.return_value = response(HTML.replace(DAY, "2012-03-05"))
     assert old.main(["--from", "2012-01-01", "--to", "2012-12-31"]) == 0
-    assert fetch.call_count == 1
-    assert fetch.call_args.args[0].endswith("sittingDate=05-03-2012")
+    fetch.assert_called_once_with(
+        "https://sprs.parl.gov.sg/search/getHansardReport/",
+        json={"sittingDate": "05-03-2012"}, headers=old.api.HEADERS, timeout=60,
+    )
     assert old.main(["--date", "2012-09-10"]) == 2
     assert fetch.call_count == 1
 

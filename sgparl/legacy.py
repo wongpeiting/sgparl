@@ -7,7 +7,9 @@ import pandas as pd
 from bs4 import BeautifulSoup, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
 from sgparl.enrich import resolve_role_titles
+from sgparl.documents import document_events
 from sgparl.parse import _grouped
+from sgparl.supplied import _listed, supplied_events
 from sgparl.transcript import (
     Event, _CHAIR, _CHAMBER, _GROUP, _LANGUAGE, _NOTE, _PROCEDURE, _QUESTION,
     _TIME, _space, _split_chamber,
@@ -25,11 +27,22 @@ _PERSON = re.compile(
 _OFFICE = re.compile(
     r"The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary|Chairman|Speaker|"
     r"Second|First|Assistant|Attorney-General|Financial Secretary|Leader of)\b[^:]*"
-    r"|His Excellency the Governor", re.I,
+    r"|The President(?: \([^:()]+\))?|His Excellency the Governor", re.I,
 )
 _COLUMN = re.compile(r"(?:Page|Column)(?: No\.?)?\s*:?\s*\d+[A-Za-z]?", re.I)
 _LANGUAGE_SUFFIX = re.compile(r"\s*(\(In (?:Mandarin|Malay|Tamil|English|Chinese)\))$", re.I)
 _QUOTE = re.compile(r"\bquote (?:the )?Hansard\b.*[:–-]$", re.I)
+_QUOTED_REPLY = re.compile(r"\b(?:said|told me|replied|asked me)\s*:$", re.I)
+_OFFICE_FOR = re.compile(r"\(for the [^()]+\)", re.I)
+_ADJOURNMENT = re.compile(
+    r'["“]?That (?:Parliament|this House|the Assembly) do now adjourn\.?["”]?\s*[-–—]\s*\[([^\[\]]+)\]\.?', re.I,
+)
+_FORMAL_BUSINESS = re.compile(
+    r"Resolved\.|BILLS INTRODUCED|"
+    r"With the consent of [^,]+ and the general assent of Members present,|"
+    r"Thereupon [^:]+ left the Chair of the Committee and took the Chair of the (?:Assembly|House)\.",
+    re.I,
+)
 _SECTION = {
     "ORAL ANSWERS TO QUESTIONS": "OA", "WRITTEN ANSWERS TO QUESTIONS": "WA",
     "BILLS": "BI", "MOTIONS": "MO", "MINISTERIAL STATEMENTS": "MI", "BUDGET": "BU",
@@ -68,7 +81,9 @@ def _reports(html):
         # Restrict the attendance exception to a roll heading.
         if not title and not section and re.search(
                 r"(?m)^(?:PRESENT|ABSENT)\s*[:–—-]?\s*(?:$|(?:Mr|Mrs|Ms|Mdm|Dr|Prof)\b)",
-                body.get_text("\n", strip=True)[:250]):
+                body.get_text("\n", strip=True)[:250]) and not re.search(
+                    r"<!--\s*(?:MP_NAME|SECTION_NAME|Mr |Dr |Ms )|topictitle1|"
+                    r"\bin the chair\b|</(?:b|strong)>\s*:|:\s*</(?:b|strong)>", block, re.I):
             continue
         if not title and not section and not fields.get("sit_date") and not fields.get("sitting date"):
             if pages:
@@ -90,9 +105,13 @@ def _reports(html):
         yield previous, section_type, pages
 
 
-def _tokens(node, bold=False, italic=False):
+def _tokens(node, bold=False, italic=False, *, whole=False):
     """Emit visible text once, retaining the hidden speaker cues and rule boundaries."""
     if isinstance(node, Comment):
+        marker = re.fullmatch(r"(?:HIDDEN_)?(TITLE|SECTION)_NAME\s*:\s*(.+)", _space(node), re.I)
+        if whole and marker:
+            yield marker[1].lower(), marker[2]
+            return
         label = _space(re.sub(r"^MP_NAME\s*:\s*", "", node.strip(), flags=re.I)).rstrip(":")
         if _speaker(label) or re.match(r"^MP_NAME\s*:", node.strip(), re.I):
             yield "comment", label
@@ -104,12 +123,31 @@ def _tokens(node, bold=False, italic=False):
         return
     elif node.name == "hr":
         yield "rule", ""
+    elif (whole and node.name == "table" and node.find("br", recursive=False)
+          and (node.find("b", recursive=False) or node.find("div", recursive=False))):
+        # In several old files a missing </table> swallows the rest of
+        # the sitting. Keep real rows out of speeches. Recover siblings
+        # *outside* those rows, including the original speaker comments.
+        for child in node.children:
+            if child.name in {"tr", "tbody", "thead", "tfoot", "td", "th"}:
+                yield "table", _space(child.get_text(" "))
+            else:
+                yield from _tokens(child, bold, italic, whole=whole)
     elif node.name == "table" or "fns" in node.get("class", []):
         yield "table" if node.name == "table" else "note", _space(node.get_text(" "))
     else:
         block = node.name in _BLOCK
         if block:
             yield "break", ""
+        if whole and node.name == "h1" and {"topictitle1", "topicgroup"} & set(node.get("class", [])):
+            marker = "section" if "topicgroup" in node.get("class", []) else "title"
+            yield marker, _space(node.get_text(" "))
+        if whole and node.name == "div" and node.get("align", "").lower() == "center" and (
+                node.find(["h4", "b", "strong"]) is not None):
+            title = _space(node.get_text(" "))
+            # Early reports distinguish main headings from parenthesised subtitles.
+            if re.match(r"^[A-Z][A-Z '&.,/–-]{3,}", title) and len(title) <= 260:
+                yield "center", title
         if node.name in {"b", "strong"}:
             # Inline labels can follow speech on the same line.
             value = _space(node.get_text())
@@ -121,15 +159,15 @@ def _tokens(node, bold=False, italic=False):
         for child in node.children:
             yield from _tokens(child, bold or node.name in {"b", "strong"},
                                italic or node.name in {"i", "em", "u"} or
-                               "hcHeading" in node.get("class", []))
+                               "hcHeading" in node.get("class", []), whole=whole)
         if block:
             yield "break", ""
 
 
-def _lines(pages):
+def _lines(pages, *, whole=False):
     for page in pages:
         runs = []
-        for kind, value in _tokens(page):
+        for kind, value in _tokens(page, whole=whole):
             if kind == "text":
                 runs.append(value)
                 continue
@@ -166,10 +204,13 @@ def _label(raw, printed, pending):
         candidate = candidate[:lang.start()].strip()
         body = lang[1] + ": " + body
     if pending and colon and not lang and (not candidate or re.fullmatch(r"\([^()]+\)", candidate)):
+        if _OFFICE_FOR.fullmatch(candidate) and not pending.endswith(candidate):
+            return f"{pending} {candidate}", body.strip()
         return pending, body.strip()
     # Keep the original bold label when the constituency sits outside it.
     if printed and candidate.startswith(printed) and _PERSON.fullmatch(printed):
-        if re.fullmatch(r"\s*\([^()]+\)", candidate[len(printed):]):
+        suffix = candidate[len(printed):].strip()
+        if re.fullmatch(r"\([^()]+\)", suffix) and not _OFFICE_FOR.fullmatch(suffix):
             candidate = printed
     if not _speaker(candidate) or re.search(
             r"\b(?:said|asked|says|will|has|had|noted|replied|is|was|told|spoke|mentioned|"
@@ -177,25 +218,71 @@ def _label(raw, printed, pending):
         return "", raw
     if not colon and _GROUP.fullmatch(candidate):
         return "", raw
-    # A hidden comment may supply an office missing from the visible label.
+    # A hidden comment can supply an office, but often omits the constituency
+    # or minister represented in a complete printed label.
     if pending and get_mp_name(pending) == get_mp_name(candidate) != "":
-        if not _OFFICE.fullmatch(candidate) and not _CHAIR.fullmatch(candidate):
+        complete = "(" in candidate and (lang or ":" in printed or not printed or
+                                          "(for the " in candidate.lower())
+        if not complete and not _OFFICE.fullmatch(candidate) and not _CHAIR.fullmatch(candidate):
             candidate = pending
     return candidate, body.strip()
 
 
-def _events(pages):
+def _roster(pages, listed):
+    """The original full-sitting HTML often has only hidden speaker tags.
+
+    Use them to corroborate an unusual printed label, never to substitute
+    a different spelling or to assign speech to a silent attendee.
+    """
+    labels = set(listed)
+    for page in pages:
+        for node in page.find_all(string=lambda value: isinstance(value, Comment)):
+            label = _space(re.sub(r"^MP_NAME\s*:\s*", "", node.strip(), flags=re.I)).rstrip(":")
+            if _speaker(label):
+                labels.add(label)
+    names = {s.partition(" (")[0] for s in labels}
+    offices = {role.split(" and ")[0] for s in labels for role in re.findall(r"\(([^()]+)\)", s)}
+    return names, offices
+
+
+def _corroborated_label(raw, names, offices):
+    """Require both a direct address or interjection and a corroborating label."""
+    match = re.match(r"^([^;:]{2,120});\s+((?:Sir,|Order[.!]|Mr (?:Deputy )?Speaker,).*)$", raw)
+    if match and (match[1] in names or _CHAIR.fullmatch(match[1])):
+        return match.groups()
+    match = re.match(r"^(The (?:Chief|Prime|Deputy Prime) Minister) "
+                     r"((?:Had|If|I|We|May|Would)\b[^:;.?!]{0,70}, Sir[,\.].*)$", raw)
+    if match and match[1][4:] in offices:
+        return match.groups()
+    match = re.match(r"^(.{2,100}?) (On a point of order, (?:Mr (?:Deputy )?Speaker|Sir)\b.*)$", raw)
+    if match and _PERSON.fullmatch(match[1]) and (match[1] in names or match[1][:-1] in names):
+        return match.groups()
+    # A one-letter error in an honorific can otherwise give a short reply
+    # to the preceding speaker. Require the entire multiword name to match.
+    match = re.fullmatch(r"([A-Z][a-z]{1,5})( [\w'’.-]+(?: [\w'’.-]+)+): ((?:Yes|No)[.!])", raw)
+    if match:
+        title, name, body = match.groups()
+        if any(s.endswith(name) and len(s) == len(title + name)
+               and sum(a != b for a, b in zip(title, s)) == 1 for s in names):
+            return title + name, body
+    return "", raw
+
+
+def _events(pages, *, lines=None, roster=None):
+    listed, (names, offices) = roster or _participants(pages)
     speaker = pending = heading = language = ""
+    fragment = ""
     group = 0
     start = True
-    rule = footnote = quoting = notices = False
-    for kind, raw, printed, styled in _lines(pages):
+    rule = footnote = quoting = notices = quoted_reply = resolved = False
+    for kind, raw, printed, styled in (_lines(pages) if lines is None else lines):
         if kind == "rule":
             rule, footnote = not footnote, False
             continue
         if kind == "comment":
-            rule = footnote = False
+            rule = footnote = quoted_reply = False
             if _speaker(raw):
+                fragment = ""
                 notices = False
                 if raw != speaker:
                     quoting = False
@@ -221,9 +308,37 @@ def _events(pages):
         if _NOTE.fullmatch(raw) or _CHAMBER.fullmatch(raw):
             yield Event(0, raw, "stage", raw, heading=heading)
             continue
+        # A motion's named mover is documentary evidence, not a floor
+        # speech. A quoted resolution following "Resolved." is procedural.
+        motion = _ADJOURNMENT.fullmatch(raw)
+        if motion or (resolved and re.match(r'^["“]?That\b', raw, re.I)):
+            if motion and not resolved and _speaker(motion[1]):
+                yield Event(0, raw, "motion", raw, motion[1], "mover", heading)
+            else:
+                yield Event(0, raw, "procedure", raw, heading=heading)
+            speaker = pending = language = heading = ""
+            resolved = False
+            continue
+        resolved = bool(re.fullmatch(r"Resolved[.,]?", raw, re.I))
+        # A bold office label can straddle a column break. Only join pieces
+        # when the hidden label confirms the full text. Keep page events in place.
+        if pending and printed == raw:
+            combined = f"{fragment} {raw}".strip()
+            if ((pending.startswith(combined + " ") and combined.count("(") > combined.count(")"))
+                    or (fragment and pending == combined)):
+                fragment = combined if pending != combined else ""
+                yield Event(0, raw, "label", raw, pending, "printed", heading)
+                continue
+        fragment = ""
         # A member reading earlier proceedings may quote a whole exchange.
         # Within it, plain "Mr X:" lines belong to the reader.
-        label, body = ("", raw) if quoting and not printed else _label(raw, printed, pending)
+        quoted = quoting or (quoted_reply and re.match(r'^[^:]+:\s*["“]', raw))
+        label, body = ("", raw) if quoted and not printed else _label(raw, printed, pending)
+        attribution = "printed" if printed else "plain"
+        if not label and not quoted and not printed and not notices:
+            label, body = _corroborated_label(raw, names, offices)
+            attribution = "corroborated"
+        quoted_reply = bool((speaker or label) and _QUOTED_REPLY.search(raw))
         if speaker and (_QUOTE.search(raw) or raw.startswith(("'", "‘"))):
             quoting = True
         if quoting and re.search(r"(?<!-)['’]\.?$", raw):
@@ -234,7 +349,7 @@ def _events(pages):
             yield Event(0, raw, "procedure", raw, heading=heading)
             continue
         notices = False
-        if not label and (_PROCEDURE.match(raw) or re.fullmatch(
+        if not label and (_PROCEDURE.match(raw) or _FORMAL_BUSINESS.fullmatch(raw) or re.fullmatch(
                 r"\[?\(?proc text\)?\]?|(?:Mr|Dr|Ms|Mrs) [^:]+ rose\s*[-–—]?", raw, re.I)):
             yield Event(0, raw, "procedure", raw, heading=heading)
             if not re.match("Question proposed", raw, re.I):
@@ -250,11 +365,14 @@ def _events(pages):
             if _CHAIR.fullmatch(label) or _OFFICE.fullmatch(label):
                 heading = ""
             speaker, language, start = label, "", True
-            attribution = "printed" if printed else "plain"
         elif pending:
             attribution = "comment"
         elif speaker:
             attribution = "continued"
+        elif not group and len(listed) == 1 and re.match(r"^I (?:thank|beg to|wish to|rise to)\b", body) \
+                and _speaker(next(iter(listed))):
+            speaker = next(iter(listed))
+            attribution = "sole_listed"
         else:
             yield Event(0, raw, "unattributed", raw, heading=heading)
             continue
@@ -273,15 +391,103 @@ def _events(pages):
         yield Event(0, raw, kind, body, speaker, attribution, heading, language, group)
 
 
+def _participants(pages):
+    listed = set(_listed(pages))
+    return listed, _roster(pages, listed)
+
+
+_HEAD_LINE = re.compile(
+    r"Head (?:[A-Z]{1,2}|[A-Z]?\s*\d{1,5}[A-Z]?)(?: \(con\s*td?\.?\))?\s*[-–−—]", re.I)
+
+
+def _section_code(title, default=""):
+    value = title.upper()
+    if value.startswith(("ADDENDA", "ADDENDUM TO PRESIDENT")):
+        return "ADDENDA"
+    if value.startswith(("ESTIMATES OF EXPENDITURE", "ANNUAL ESTIMATES OF EXPENDITURE",
+                         "COMMITTEE OF SUPPLY", "HEAD ", "BUDGET", "ANNUAL BUDGET STATEMENT",
+                         "DEBATE ON ANNUAL BUDGET")):
+        return "BU"
+    if value.startswith(("ADJOURNMENT", "PERMISSION TO MEMBER", "APPENDI", "VERNACULAR")):
+        return "OS"
+    return next((code for label, code in _SECTION.items() if value.startswith(label)), default)
+
+
+def _parts(title, section, pages):
+    """Separate whole reports without mistaking an HTML page break for a new debate."""
+    if title or section:
+        yield title, section, None
+        return
+    rows = list(_lines(pages, whole=True))
+    sections = any(k == "section" for k, *_ in rows)
+    marked = sections or any(k == "title" for k, *_ in rows)
+    rolling = any(re.fullmatch(r"PRESENT\s*:?", raw, re.I) for kind, raw, *_ in rows if kind == "line")
+    if not marked and not rolling:
+        yield title, section, rows
+        return
+    chunk = []
+    waiting = rolling
+    parent = ""
+    for row in rows:
+        kind, raw, *_ = row
+        if waiting and kind == "line" and re.fullmatch(r"PRESENT\s*:?", raw, re.I):
+            waiting = False
+            continue
+        if kind == "center" and (marked or waiting or raw.rstrip(":") in {"PRESENT", "ABSENT"}):
+            continue
+        # In annual statements the finance minister's section headings
+        # use the same centring as report titles. Keep the visible line
+        # in the stream without terminating the minister's speech.
+        if (kind == "center" and title.upper() in {"ANNUAL BUDGET STATEMENT", "BUDGET STATEMENT"}
+                and not _section_code(raw) and not raw.endswith(" BILL")):
+            continue
+        if kind in {"section", "title", "center"} or (
+                not marked and kind == "line" and _HEAD_LINE.fullmatch(raw)):
+            if chunk:
+                yield title, section, chunk
+                chunk = []
+            if kind == "section":
+                parent = "" if raw.upper() == "ATTENDANCE" else _section_code(raw, raw[:2].upper())
+                section = parent
+                title = raw
+            else:
+                # A new ministry can follow ATTENDANCE or an intervening
+                # motion with no new section marker. Its own heading wins.
+                section = _section_code(raw, parent if marked else section)
+                title = raw
+            if kind == "line":
+                chunk.append(row)
+            continue
+        if waiting or title.upper() == "ATTENDANCE":
+            continue
+        if rolling and not title:
+            # Some days have no heading between the roll and the first turn.
+            if kind != "comment" and not (kind == "line" and ":" in raw and _speaker(raw.split(":")[0])):
+                continue
+            title = "Proceedings"
+        chunk.append(row)
+    if chunk:
+        yield title, section, chunk
+
+
+def _debates(html):
+    for title, section, pages in _reports(html):
+        roster = _participants(pages)
+        for name, code, lines in _parts(title, section, pages):
+            events = list(_events(pages, lines=lines, roster=roster))
+            events = supplied_events(pages, code, events)
+            credit = "ADDENDA, " + name if code == "ADDENDA" else name
+            yield name, code, document_events(credit, events)
+
+
 def parse_topics_and_speeches(html, date, *, with_events=False):
     """Legacy topic and speech lists, optionally with modern-compatible event rows."""
     topics, speeches, trace = [], [], []
     digest = sha256(html.encode()).hexdigest() if with_events else ""
-    for order, (title, section, pages) in enumerate(_reports(html), 1):
+    for order, (title, section, events) in enumerate(_debates(html), 1):
         topic_id = f"{date}-T-{order:03d}"
         topics.append(dict(topic_id=topic_id, date=date, topic_order=order,
                            title=title[:200], section_type=section))
-        events = list(_events(pages))
         ids = {}
         for group, speaker, text in _grouped(events):
             ids[group] = f"{topic_id}-S-{group:05d}"

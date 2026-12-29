@@ -27,7 +27,7 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from sgparl import cli
+from sgparl import api, cli
 from sgparl.enrich import resolve_role_titles
 from sgparl.legacy import parse_topics_and_speeches
 from sgparl.parse import _EVENT_COLUMNS, _SPEECH_COLUMNS
@@ -40,8 +40,8 @@ _SCHEMA = "legacy-v1"
 
 def fetch_full_report(date_ddmmyyyy):
     """Reject HTTP and application errors before parsing any sitting."""
-    url = f"{BASE_URL}/getHansardReport/?sittingDate={date_ddmmyyyy}"
-    r = requests.get(url, timeout=60)
+    url = f"{BASE_URL}/getHansardReport/"
+    r = requests.post(url, json={"sittingDate": date_ddmmyyyy}, headers=api.HEADERS, timeout=60)
     r.raise_for_status()
     data = r.json()
     html = data.get("htmlFullContent") if isinstance(data, dict) else None
@@ -51,46 +51,83 @@ def fetch_full_report(date_ddmmyyyy):
 
 
 def parse_attendance(html):
-    """Read the printed roll only. Do not infer attendance from later speeches."""
-    # A full report can concatenate many HTML documents. In particular the
-    # first speaker after the roll often has a constituency in parentheses.
-    member = re.compile(rf"\b(?:{_PREFIXES})\s+[\w. '’‐‑-]+?\s*(?=\()", re.I)
+    """Only credit a printed roll. Keep roll state through column/page breaks."""
+    title = rf"(?:Asst\.?\s*Prof\.?|{_PREFIXES}|Sir|Dato'|Datuk)"
+    prefix = re.compile(
+        rf"^(?:(?:The )?(?:Honourable|Hon\.) )?(?:Mr (?:Deputy )?Speaker\s*\(\s*)?"
+        rf"({title})(?:[.,]?\s+|(?<=\.)(?=[A-Z]))(?:(?:\[NS\]|\(NS\))\s*)?", re.I)
     heading = re.compile(r"^(present|absent)\b\s*[:–—-]?\s*", re.I)
-    for block in re.split(r"<html\b[^>]*>", html, flags=re.I):
-        if not re.search(r"\bpresent\b", block, re.I):
-            continue
-        soup = BeautifulSoup(block, "html.parser")
-        for tag in soup.find_all(["br", "p", "div", "tr", "li", "h1", "h2", "h3"]):
-            tag.insert_before("\n")
-            tag.insert_after("\n")
-        roll = {}
-        present = None
-        text = soup.get_text(" ", strip=False)
-        text = re.sub(r"(?<=\))\s+(?=(?:present|absent)\b)", "\n", text, flags=re.I)
-        for line in text.splitlines():
-            line = " ".join(line.split())
-            if not line:
+    page = re.compile(r"(?:column|page)(?: no\.?)?\s*:?\s*\d+[a-z]?", re.I)
+    roll = {}
+    present = None
+    continued = False
+    previous = ""
+
+    def lines():
+        for block in re.split(r"<html\b[^>]*>", html, flags=re.I):
+            if present is None and not re.search(r"\bpresent\b", block, re.I):
                 continue
-            label = heading.match(line)
-            if label:
-                present = label[1].lower() == "present"
-                line = line[label.end():]
-                if not line:
-                    continue
-            if present is None:
-                continue
-            if re.search(r"\)\s*:", line) or not member.match(line):
+            # Wraps in the HTML source can occur in the middle of a name.
+            # Only visible block boundaries delimit roll entries.
+            # Only the header precedes the first tagged speaker. Avoid
+            # rebuilding an entire day's HTML to read its first few pages.
+            block = re.split(r"<!--\s*(?:MP_NAME\s*:|(?:Mr|Dr|Mrs|Miss|Inche)\s+)",
+                             block, maxsplit=1, flags=re.I)[0]
+            soup = BeautifulSoup(re.sub(r"\s+", " ", block), "html.parser")
+            for tag in soup.find_all(["br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"]):
+                tag.insert_before("\n")
+                tag.insert_after("\n")
+            text = soup.get_text(" ", strip=False)
+            # A repeated page masthead sometimes divides a single roll.
+            text = re.sub(r"\bPARLIAMENTARY DEBATES\s+SINGAPORE\s+OFFICIAL REPORT\b"
+                          r".{0,300}?The House met at [^\n]+", "\n", text, flags=re.S)
+            text = re.sub(r"(?<=\))\.?\s+(?=(?:present|absent)\b)", "\n", text, flags=re.I)
+            text = re.sub(rf"(?<=\))\.?[ \t]+(?={title}\s+)", "\n", text)
+            for line in text.splitlines():
+                if line.strip():
+                    yield " ".join(line.split())
+
+    for line in lines():
+        label = heading.match(line)
+        if label and (present is not None or label[1].lower() == "present"):
+            line = line[label.end():]
+            if line and not prefix.match(line):
                 if roll:
                     break
-                present = None
                 continue
-            for match in member.finditer(line):
-                name = get_mp_name(match[0].strip())
-                if name and name.upper() != "SPEAKER":
-                    roll.setdefault(name, present)
-        if roll:
-            return [{"member_name": n, "is_present": p} for n, p in roll.items()]
-    return []
+            present = label[1].lower() == "present"
+            if not line:
+                continue
+        if present is None:
+            continue
+        if page.fullmatch(line):
+            continued = True
+            continue
+        # End at a debate heading or spoken label, even if the speaker has
+        # a constituency just like a member on the roll.
+        if re.search(r"(?<!\. ):|^\[", line):
+            break
+        if previous.endswith(line):
+            continue
+        match = prefix.match(line)
+        if match and ("(" in line or re.search(r", (?:Deputy )?Speaker\.?$", line, re.I)):
+            name = re.split(r"[(,)]", line[match.end():], maxsplit=1)[0].strip()
+            if name and name.upper() != "SPEAKER":
+                if name.startswith("Dr ") and "prof" in match[1].lower():
+                    name = name[3:]
+                roll.setdefault(get_mp_name(match[1] + " " + name) or name, present)
+                previous = line
+        elif not line.isupper() and (")" in line or (continued and line.endswith("."))
+                                     or re.match(r"^(?:Senior )?(?:Minist(?:er|ry)|Parliamentary Secretary)\b", line)):
+            # A portfolio can continue after a column break. A stray damaged
+            # roll entry must neither create a guessed name nor end the roll.
+            pass
+        elif roll:
+            break
+        else:
+            present = None
+        continued = False
+    return [{"member_name": name, "is_present": status} for name, status in roll.items()]
 
 
 def parse_sitting_metadata(html):
@@ -103,6 +140,10 @@ def parse_sitting_metadata(html):
         if not value:
             continue
         if key == "sit_date":
+            # 2003–11 exports also print YYYYMMDD and YYYYMM-DD. Require
+            # all eight digits and check every visible date independently.
+            if re.fullmatch(r"\d{6}-?\d{2}", value):
+                value = datetime.strptime(value.replace("-", ""), "%Y%m%d").strftime("%Y-%m-%d")
             dates.add(datetime.strptime(value, "%Y-%m-%d").date().isoformat())
         tags.setdefault(key, value)
     text = soup.get_text(" ", strip=True)
@@ -126,9 +167,12 @@ def parse_sitting_metadata(html):
     }
 
 
-def _process_one_date(date, with_events=False):
+def _process_one_date(date, with_events=False, *, data=None):
     request_date = datetime.strptime(date, "%Y-%m-%d").strftime("%d-%m-%Y")
-    html, envelope = fetch_full_report(request_date)
+    if data is None:
+        html, envelope = fetch_full_report(request_date)
+    else:
+        html, envelope = data["htmlFullContent"], data
     envelope_day = (envelope.get("metadata") or {}).get("sittingDate")
     if envelope_day and envelope_day != date:
         received = datetime.strptime(envelope_day, "%d-%m-%Y").date().isoformat()
@@ -185,6 +229,7 @@ def main(argv=()):
     parser.add_argument("--from", dest="start", metavar="YYYY-MM-DD")
     parser.add_argument("--to", dest="end", metavar="YYYY-MM-DD")
     parser.add_argument("--output", type=Path, default=OUTPUT_DIR)
+    parser.add_argument("--input-dir", type=Path, help="Read saved YYYY-MM-DD.json full sittings offline")
     parser.add_argument("--with-events", action="store_true", help="Write source events to events.csv")
     args = parser.parse_args(argv)
     tables = ["speeches", "topics", "attendance", "sittings"]
@@ -204,14 +249,16 @@ def main(argv=()):
     errors = 0
     for i, date in enumerate(remaining, 1):
         try:
-            frames = _process_one_date(date, with_events=args.with_events)
+            data = cli._read_capture(args.input_dir / f"{date}.json") if args.input_dir else None
+            frames = _process_one_date(date, with_events=args.with_events, data=data)
             cli.append_csv(frames, args.output, schema=_SCHEMA)
             print(f"[{i}/{len(remaining)}] {date}: {len(frames['topics'])} topics, "
                   f"{len(frames['speeches'])} speeches", flush=True)
         except Exception as exc:
             errors += 1
             print(f"[{i}/{len(remaining)}] {date}: ERROR - {exc}", flush=True)
-        time.sleep(random.uniform(0.5, 1.0))
+        if not args.input_dir:
+            time.sleep(random.uniform(0.5, 1.0))
     if errors:
         print(f"Failed dates: {errors}. Rerun the command to retry.", file=sys.stderr)
     return int(bool(errors))
