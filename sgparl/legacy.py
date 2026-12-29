@@ -7,6 +7,7 @@ import pandas as pd
 from bs4 import BeautifulSoup, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
 from sgparl.enrich import resolve_role_titles
+from sgparl.corrections import apply_reviews
 from sgparl.cos import is_budget_title
 from sgparl.documents import document_events
 from sgparl.parse import _grouped
@@ -532,5 +533,9 @@ def parse_topics_and_speeches(html, date, *, with_events=False):
     # This public function has historically returned role columns. Never
     # expose placeholder False values to callers that bypass the CLI.
     if speeches:
-        speeches = resolve_role_titles(pd.DataFrame(speeches)).to_dict("records")
+        frame = pd.DataFrame(speeches)
+        apply_reviews(frame)
+        # Preserve the legacy-v1 schema, including on days without review rules.
+        resolved = resolve_role_titles(frame)
+        speeches = resolved.drop(columns="correction_id").to_dict("records")
     return (topics, speeches, trace) if with_events else (topics, speeches)

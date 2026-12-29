@@ -43,13 +43,31 @@ def index():
     return records
 
 
+@lru_cache(maxsize=1)
+def early_index():
+    """The 2013–15 review distinguishes cut presentations from other turns only."""
+    path = Path(__file__).resolve().parents[1] / "seeds" / "cos_history" / "phases.csv"
+    records = {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            key = row["date"], row["head"], row["source_sha256"]
+            if key in records or not "2013" <= key[0][:4] <= "2015":
+                raise ValueError(f"Invalid early COS section {key}")
+            records[key] = row
+    return records
+
+
+def reviewed_section(key):
+    return early_index().get(key) if key[0][:4] < "2016" else index().get(key)
+
+
 def match(key, events):
-    row = index().get(key)
+    row = reviewed_section(key)
     if row is None:
         return {r["speech_id"]: "unreviewed" for r in events if r["speech_id"] and r["kind"] == "speech"}
     digest, starts = signature(events)
     phases = {}
-    for phase in PHASES:
+    for phase in (("cut", "other") if "other" in row else PHASES):
         for start in row[phase].split():
             if start in phases:
                 raise ValueError(f"Duplicate COS decision for {key} at {start}")

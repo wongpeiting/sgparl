@@ -1,4 +1,8 @@
 date,correction_id,label,body_sha256,member_name,role
+2011-03-04,trade-110304,Mr Yeo Guat Kwang enquired on the progress of the consumer product safety framework,6a7a95de97434c27a4e58d0a2190f731c726f919dd55a1a5d37b58f91626accd,Sam Tan Chin Siong,reply
+2013-03-11,finance-130311-a,Mrs Josephine Teo,65cf45f46e546cc4b6cdd4d502f7e7acc1957726f60f9d56862e988017ba84f1,Jessica Tan Soon Neo,cut
+2013-03-11,finance-130311-b,Mrs Josephine Teo,64a387eb1a65fa3f2c5ac25f4b108ca2d9252d8796e4d6c42bb0eb4243fcaa1c,Jessica Tan Soon Neo,cut
+2013-03-11,finance-130311-c,Mrs Josephine Teo,1a01e508f7063ea3edfab0f051365fd013a1412b6f85966c749966499227bafe,Jessica Tan Soon Neo,cut
 2016-04-07,low-yen-ling,Mr Low Thia Khiang,06ad33d422e515cbeb5860d32baf20b453d124248e6fd280a9d634f21e8d9564,Low Yen Ling,reply
 2016-04-14,supply-160414-report,The Senior Minister of State for Finance (Ms Indranee Rajah),e117776edb5ce39272290b01ad1a102f675b93d1c126f2bc42ede0f7ede15323,Indranee Rajah,closing_business
 2016-04-14,supply-160414-motion,Ms Indranee Rajah,aa4b64dc92bb5d10599f9b36d91fe2a6891a080415e4207b538be17d958ed9db,Indranee Rajah,closing_business

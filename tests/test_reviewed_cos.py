@@ -79,7 +79,7 @@ def test_checked_in_review_inventory():
     assert len(phases) == 250
     counts = {k: sum(len(row[k].split()) for row in phases.values()) for k in cos_phases.PHASES}
     assert counts == dict(cut=5940, reply=2363, later=1489, procedure=86, withdrawal=1, false_start=1)
-    assert len(corrections._rules()[0]) == 18
+    assert len(corrections._rules()[0]) == 22
 
 
 @pytest.mark.parametrize("review_first", [True, False])
@@ -118,7 +118,6 @@ def test_strict_audit_rejects_new_sources_and_inconsistent_phases(monkeypatch, t
     record = dict.fromkeys(cos_phases.PHASES, "")
     record.update(span_sha256=cos_phases.signature(e.to_dict("records"))[0], cut="1")
     monkeypatch.setattr(cos_phases, "index", lambda: {key: record})
-    monkeypatch.setattr(audit_cos, "index", cos_phases.index)
     with pytest.raises(ValueError, match="phase mismatch"):
         check()
     e.assign(cos_phase="cut").to_csv(tmp_path / "events.csv", index=False)

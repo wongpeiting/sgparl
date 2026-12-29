@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sgparl.cos import single_head
-from sgparl.cos_phases import index, match
+from sgparl.cos_phases import match, reviewed_section
 
 
 def read(file):
@@ -56,7 +56,7 @@ def audit(directory, start, stop, require_reviewed=False):
             raise ValueError(f"Missing events or inconsistent source fingerprints for {tid}")
         if require_reviewed:
             key = (topic["date"], head, next(iter(hashes)))
-            if key not in index() or not {"member_name", "cos_phase", "correction_id"} <= group[0].keys():
+            if not reviewed_section(key) or not {"member_name", "cos_phase", "correction_id"} <= group[0].keys():
                 raise ValueError(f"Missing COS review or changed source for {tid}")
             expected = match(key, group)
             if any(e["cos_phase"] != expected.get(e["speech_id"], "") for e in group):

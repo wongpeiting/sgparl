@@ -1,0 +1,254 @@
+"""Build annual COS tables from reviewed passages and independent filing records.
+
+A passage may cover several filings and one filing may span several passages.
+Count words on the passage side of the join, even for shared notices.
+"""
+from collections import defaultdict
+from operator import itemgetter
+
+from sgparl.cos_history import require, rows, write
+
+
+def _group(records, *fields):
+    groups = defaultdict(list)
+    key = itemgetter(*fields)
+    for record in records:
+        groups[key(record)].append(record)
+    return groups
+
+
+def _index(records, *fields):
+    result = {}
+    key = itemgetter(*fields)
+    for record in records:
+        value = key(record)
+        require(value not in result, f"Duplicate {fields} in COS review: {value}")
+        result[value] = record
+    return result
+
+
+def _join(values):
+    return " | ".join(dict.fromkeys(value for value in values if value))
+
+
+def _sum(records, field):
+    return sum(int(r[field] or 0) for r in records)
+
+
+def _presenters(passages):
+    return len({r["person_id"] for r in passages})
+
+
+def _roster(passages, parts, filings, register):
+    fields = ("year", "head", "person_id")
+    groups = _group(passages, *fields)
+    earlier = _group(filings, *fields)
+    later = _index(rows(register / "member_head_year.csv"), *fields)
+    require(not earlier.keys() & later.keys(), "Overlapping filing registers")
+    keys = earlier.keys() | later.keys()
+    require(groups.keys() <= keys, "A presenter is missing from the filing register")
+    roster = []
+    for key in sorted(keys):
+        year, head, person = key
+        turns = groups.get(key, [])
+        require((year, head) in parts, f"Missing section for {key}")
+        if key in earlier:
+            entries = earlier[key]
+            person_row = entries[0]
+            name = person_row["roll_name"]
+            require(all(e["roll_name"] == name for e in entries),
+                    f"Inconsistent filing names for {key}")
+            linked = {pid for e in entries for pid in e["passage_ids"].split(" | ") if pid}
+            require(linked == {t["passage_id"] for t in turns},
+                    f"Filing links disagree with presentations for {key}")
+            count = len(entries)
+            scope = "listed"
+            letters = _join(e["letter"] for e in entries)
+            pages = _join(e["url"] for e in entries)
+            notes = "" if turns else _join(
+                f"{e['entry_id']} {e['disposition']} {e['chair_event']}".strip()
+                for e in entries
+            )
+        else:
+            person_row = later[key]
+            name = person_row["name"]
+            require((person_row["status"] == "recorded cut") == bool(turns),
+                    f"Register status disagrees with presentations for {key}")
+            count = person_row["paper_entries_seen"]
+            scope = person_row["paper_scope"]
+            letters = person_row["notice_letters"]
+            pages = person_row["filing_pages"]
+            notes = person_row["no_cut_note"]
+        require(all(t["name"] == name for t in turns), f"Presenter mismatch for {key}")
+        # Prefer the checked sitting-date role over the filing-day label.
+        identity = turns[0] if turns else person_row
+        roster.append(dict(
+            year=year, head=head, portfolio=parts[year, head][0]["portfolio"],
+            person_id=person, name=name, member_type=identity["member_type"],
+            seat_or_status=identity["seat_or_status"],
+            status="recorded cut" if turns else "no cut located",
+            paper_entries_seen=count, paper_scope=scope, letters=letters,
+            cut_dates=_join(t["date"] for t in turns),
+            office_holder_presenting=_join(t["office_holder"] for t in turns),
+            passages=len(turns), clean_words=_sum(turns, "clean_words"),
+            passage_ids=_join(t["passage_id"] for t in turns),
+            filing_pages=pages, notes=notes,
+        ))
+    return sorted(roster, key=itemgetter("year", "head", "name"))
+
+
+def _speakers(roster):
+    speakers = []
+    for (year, person), heads in _group(roster, "year", "person_id").items():
+        spoken = [r for r in heads if r["passages"]]
+        identity = (spoken or heads)[0]
+        speakers.append(dict(
+            year=year, person_id=person, name=identity["name"],
+            member_type=identity["member_type"], seat_or_status=identity["seat_or_status"],
+            status="recorded cut" if spoken else "no cut located",
+            heads_with_cut=len(spoken), presented_under=_join(r["head"] for r in spoken),
+            named_entries_seen=_sum(heads, "paper_entries_seen"),
+            listed_under=_join(r["head"] for r in heads if r["paper_entries_seen"]),
+            office_holder_presenting=_join(r["office_holder_presenting"] for r in spoken),
+            passages=_sum(heads, "passages"), clean_words=_sum(heads, "clean_words"),
+        ))
+    return sorted(speakers, key=itemgetter("year", "name"))
+
+
+def _annual(control, sections, passages, people, filings, checks):
+    year = control["year"]
+    announced = int(control["announced"])
+    historical = year < "2011"
+    if historical:
+        entries = notices = ""
+        coverage = "volume only"
+    else:
+        coverage = "older format" if year < "2013" else "modern format"
+        if year < "2016":
+            entries = len(filings)
+            notices = len({f["notice_id"] for f in filings})
+            require(entries == announced, f"Filing total changed in {year}")
+        else:
+            require(year in checks, f"Missing v3 filing check for {year}")
+            check = checks[year]
+            entries = int(check["paper_name_entries"])
+            notices = int(check["paper_notices"])
+            require(announced == int(check["announced"]), f"Announcement changed in {year}")
+            require(_presenters(passages) == int(check["annual_presenters"]),
+                    f"Presenter count changed in {year}")
+        require(entries == _sum(people, "named_entries_seen"),
+                f"Named entry count disagrees with roster in {year}")
+        require(len(passages) == _sum(people, "passages"),
+                f"Passage count disagrees with roster in {year}")
+    return dict(
+        year=year, coverage=coverage, announced_filings=announced,
+        paper_entries_seen=entries, paper_notices_seen=notices,
+        announced_minus_seen="" if historical else announced - entries,
+        listed_people="" if historical else sum(p["named_entries_seen"] > 0 for p in people),
+        presenters="" if historical else _presenters(passages),
+        presenter_head_pairs="" if historical else _sum(people, "heads_with_cut"),
+        listed_without_cut=_join(p["name"] for p in people if not p["heads_with_cut"]),
+        cut_passages="" if historical else len(passages),
+        cut_words="" if historical else _sum(passages, "clean_words"),
+        all_debate_words=_sum(sections, "debate_words"),
+        heads=len({s["head"] for s in sections}), segments=len(sections),
+        announcement=f"{control['topic_id']}#{control['event_order']}",
+    )
+
+
+def _percent(part, total):
+    return round(100 * part / total, 4) if total else ""
+
+
+def _head(annual, sections, turns, roster):
+    year = annual["year"]
+    head = sections[0]["head"]
+    historical = year < "2011"
+    volume = _sum(sections, "debate_words")
+    words = _sum(turns, "clean_words")
+    speakers = _presenters(turns)
+    require(speakers == sum(bool(r["passages"]) for r in roster),
+            f"Head roster mismatch in {year} {head}")
+    scope = "unavailable"
+    if not historical:
+        scope = "partial" if any(r["paper_scope"] != "listed" for r in roster) else "seen"
+    return dict(
+        year=year, head=head, portfolio=sections[0]["portfolio"],
+        coverage=annual["coverage"], sections=len(sections), debate_words=volume,
+        share_of_debate_words_pct=_percent(volume, annual["all_debate_words"]),
+        unassigned_words=_sum(sections, "unassigned_words"),
+        presenters="" if historical else speakers,
+        office_holders_presenting="" if historical else _presenters(
+            t for t in turns if t["office_holder"] == "1"
+        ),
+        cut_words="" if historical else words,
+        share_of_cut_words_pct=_percent(words, annual["cut_words"]),
+        paper_scope=scope,
+        paper_entries_seen=(_sum(roster, "paper_entries_seen")
+                            if any(r["paper_entries_seen"] for r in roster) else ""),
+        topics=_join(s["topic_id"] for s in sections),
+    )
+
+
+def _groups(turns):
+    nonexec = [t for t in turns if t["office_holder"] == "0"]
+    return {
+        "all": turns,
+        "no executive office": nonexec,
+        "elected without executive office": [t for t in nonexec if t["member_type"] == "elected"],
+    }
+
+
+def _participation(head, turns, totals):
+    for label, selected in _groups(turns).items():
+        total_people, total_words = totals[label]
+        speakers = _presenters(selected)
+        words = _sum(selected, "clean_words")
+        yield dict(
+            year=head["year"], head=head["head"], portfolio=head["portfolio"],
+            presenter_group=label, presenters=speakers, all_presenters=total_people,
+            pct_of_presenters=_percent(speakers, total_people),
+            cut_words=words, all_cut_words=total_words,
+            pct_of_cut_words=_percent(words, total_words),
+            words_per_presenter=round(words / speakers, 2) if speakers else "",
+        )
+
+
+def summarise(passages, sections, filings, controls, register, out):
+    """Check the two registers against the rebuilt text and write five CSV tables."""
+    parts = _group(sections, "year", "head")
+    by_head = _group(passages, "year", "head")
+    require({k for k in parts if k[0] >= "2011"} == by_head.keys(),
+            "Reviewed heads and passage heads differ")
+    _index(passages, "passage_id")
+    _index(filings, "entry_id")
+    roster = _roster(passages, parts, filings, register)
+    people = _speakers(roster)
+    members = _group(roster, "year", "head")
+    checks = _index(rows(register / "filing_checks.csv"), "year")
+    announcements = _index(controls, "year")
+    sittings = _group(sections, "year")
+    require(sittings.keys() == announcements.keys(), "Missing COS year or announcement")
+    cuts = _group(passages, "year")
+    filers = _group(filings, "year")
+    speakers = _group(people, "year")
+    annual, heads, participation = [], [], []
+    for year in sorted(announcements):
+        summary = _annual(announcements[year], sittings[year], cuts[year], speakers[year],
+                          filers[year], checks)
+        annual.append(summary)
+        totals = {label: (_presenters(group), _sum(group, "clean_words"))
+                  for label, group in _groups(cuts[year]).items()}
+        for head in sorted({s["head"] for s in sittings[year]}):
+            key = year, head
+            turns = by_head.get(key, [])
+            item = _head(summary, parts[key], turns, members.get(key, []))
+            heads.append(item)
+            if year >= "2011":
+                participation.extend(_participation(item, turns, totals))
+
+    write(out / "member_head_year.csv", roster)
+    write(out / "COS_speakers_2011-2026.csv", people)
+    write(out / "COS_by_head_1997-2026.csv", heads)
+    write(out / "annual_coverage.csv", annual)
+    write(out / "participation_and_words.csv", participation)

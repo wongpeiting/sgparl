@@ -79,7 +79,19 @@ With no arguments this command attempts all Version 1 dates and writes to `data/
 
 ### Rebuilding the COS register
 
-Use a new directory and follow the [offline COS run](README.md#reproducing-the-20162026-cos-review).
+For the historical corpus, follow [Rebuilding COS history](README.md#rebuilding-cos-history).
+
+```bash
+python scripts/build_cos_history.py --hansard /path/to/Hansard --out data/cos-history
+```
+
+Use the combined passage table for 2011–2026, the provisional openings for
+2007–2010 and the annual controls and ministry word counts back to 1997.
+The 80 earlier filings without a confirmed presentation have individual
+decisions in `COS_unmatched_2011-2015.csv`. Join `unmatched_evidence.csv`
+by `entry_id` to read the relevant events. Several references can support one decision.
+
+For just the 2016–2026 register use the [v3 offline run](README.md#reproducing-the-20162026-cos-review).
 The modern export records `correction_id` and `cos_phase`. Inspect `cos_phase=cut`
 for presentation passages and `member_year.csv` in the register for the member list.
 Use `--require-reviewed` on the section audit to catch a changed report.

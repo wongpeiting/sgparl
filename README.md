@@ -159,15 +159,50 @@ against the original report before publication. Word totals measure printed
 text, including translations and written answers where present. They cannot
 establish speaking time.
 
+### Rebuilding COS history
+
+Use this command for **1997–2026**. It starts from the extracted
+`Hansard_1955-2026.tar.xz` with its archived reports and v3 register.
+The branch carries the historical section boundaries, credits, filing
+links and 80 item-level review decisions in [seeds/cos_history](seeds/cos_history).
+Keep this archive alongside the checkout. The source reports are external.
+
+```bash
+python scripts/build_cos_history.py --hansard /path/to/Hansard --out data/cos-history
+```
+
+Use Python 3.10+ and a new output directory. For all original filing titles,
+printed names and page numbers, add `--paper-file /path/to/COS_audit_2004-2026/review/filing_links_2011-2015.csv`.
+This optional input supplies printed metadata. Older absence inferences
+are discarded. The core speaker, text and filing results work without it.
+
+| Period | Evidence and appropriate use |
+| --- | --- |
+| 1997–2026 | `COS_filings_1997-2026.csv` contains Parliament's annual amendment announcements. `COS_by_head_1997-2026.csv` counts published speech words, including replies, in 728 reviewed spans. Group by the dated portfolio. MND changed from U to T in 2002. |
+| 2007–2010 | `provisional_openings_2007-2010.csv` records first speakers under subject headings. Six additional co-presenters appear separately in `additional_presenters_2008.csv`. Coverage is incomplete. |
+| 2011–2026 | `COS_cut_passages_2011-2026.csv` has 8,140 passages. Count `passage_id` once even when it links to several filings. In the speaker and member–head tables filter `status` to `recorded cut` to count presenters. |
+
+The command checks 217 saved reports, including two additional dates
+for supplementary material, and reruns both importers. It checks 319 modern
+sections and all 27 v3 register CSVs before publishing the tables together.
+Supplementary estimates stay outside the annual results. A failed run
+leaves previous outputs intact. See [review methods and limitations](seeds/cos_history/README.md).
+
+The ordinary modern importer also carries `cut` and `other` on matched
+2013–2015 speech groups. A group can supply part of a passage or several
+passages. Use the history command for the four recovered unlinked blocks,
+legacy segmentation and combined roster. A CSV name refresh alone cannot
+recover these boundaries.
+
 ### Reproducing the 2016–2026 COS review
 
 The modern CLI and `parse_debate` carry two review fields on speeches
 and their linked events. The older `parse_speeches` helper returns its
 original columns. Use a fresh output directory for a v2 extraction.
-The importer refuses to append to a v1 checkpoint. Legacy exports are unchanged.
+The importer refuses to append to a v1 checkpoint. The legacy schema is unchanged.
 
 - `correction_id` points to `seeds/cos_corrections.csv`. Rules match a date,
-  printed label and SHA-256 of the whitespace-normalised speech. Sixteen
+  printed label and SHA-256 of the whitespace-normalised speech. In this period sixteen
   decisions cover four speaker credits, two calls by the Chair and ten
   pieces of closing business. Two extra fingerprints recognise older
   encodings of the same passages during CSV refresh. The 2018 maritime
