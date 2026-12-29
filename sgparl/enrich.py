@@ -56,16 +56,24 @@ def resolve_role_titles(df):
 
     Adds/updates columns:
     - member_name: filled in from role title where previously empty
-    - is_appointment: True if the speech was made in an official appointment
-      capacity (PM, Speaker, Chairman, etc.) rather than as a regular MP.
-      These can be filtered out for backbench activity analysis.
+    - is_appointment: an explicit office label or a likely reply in that role
+    - appointment_source: explicit, inferred, provided or empty. The absence of
+      a role label is not sufficient evidence of backbench status.
 
     Does NOT modify member_name_original (preserving the raw Hansard text).
     """
     df = df.copy()
 
-    if 'is_appointment' not in df.columns:
-        df['is_appointment'] = False
+    for field in ('member_name_original', 'member_name'):
+        df[field] = df[field].fillna('').astype(str)
+    # Recompute previously inferred flags if an export is reparsed. Keep
+    # positive flags supplied independently of this function.
+    provided = pd.Series(False, index=df.index)
+    if 'is_appointment' in df.columns:
+        provided = df['is_appointment'].eq(True).fillna(False)
+        if 'appointment_source' in df.columns:
+            provided &= df['appointment_source'].fillna('').isin(['', 'provided'])
+    df['is_appointment'] = False
 
     # --- Prime Minister ---
     pm_mask = (
@@ -102,7 +110,8 @@ def resolve_role_titles(df):
 
     # --- All ministerial speeches ---
     minister_mask = df['member_name_original'].str.contains(
-        r'Minister|Parliamentary Secretary', case=False, na=False
+        r'\b(?:Minister|Parliamentary Secretary|Leader of the House)\b',
+        case=False, na=False
     )
     df.loc[minister_mask, 'is_appointment'] = True
 
@@ -115,6 +124,9 @@ def resolve_role_titles(df):
         r'\[(?:Deputy )?Speaker.*in the Chair\]',
         case=False, na=False, regex=True,
     ) | df['member_name_original'].str.rstrip(' :').str.fullmatch(_CHAIR, na=False)
+    chairing_mask |= df['member_name_original'].str.contains(
+        r'\((?:Mr |Mdm |Madam )?(?:Deputy )?(?:Speaker|Chairman)\)\s*:?\s*$',
+        case=False, na=False)
     df.loc[chairing_mask, 'is_chairing'] = True
     df.loc[chairing_mask, 'is_appointment'] = True
 
@@ -170,6 +182,27 @@ def resolve_role_titles(df):
     df.loc[allcaps_mask, 'is_noise'] = True
     df.loc[procedural_mask, 'is_noise'] = True
     df.loc[artifact_mask, 'is_noise'] = True
+
+    df['appointment_source'] = ''
+    df.loc[provided, 'appointment_source'] = 'provided'
+    df.loc[df['is_appointment'], 'appointment_source'] = 'explicit'
+    df.loc[provided, 'is_appointment'] = True
+    # Ministerial replies often use a bare name after a full title. Infer
+    # only forward in transcript order, within this date and topic. Never
+    # propagate a chair assignment or use a surname-only/fuzzy match.
+    if {'date', 'topic_id'} <= set(df) and not df.empty:
+        names = df['member_name'].str.strip()
+        eligible = (names.ne('') & df['date'].fillna('').ne('') &
+                    df['topic_id'].fillna('').ne('') & ~df['is_noise'] & ~df['is_chairing'])
+        # Scope by row order, not lexical speaker order. Reparse preserves
+        # the original sequence of rows within each sitting.
+        prior = (minister_mask & eligible).groupby(
+            [df['date'], df['topic_id'], names], sort=False, dropna=False
+        ).cummax()
+        bare = ~df['member_name_original'].str.contains(r'[()]', na=False)
+        inferred = prior & eligible & bare & ~df['is_appointment']
+        df.loc[inferred, 'is_appointment'] = True
+        df.loc[inferred, 'appointment_source'] = 'inferred'
 
     return df
 

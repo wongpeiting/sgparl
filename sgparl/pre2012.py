@@ -1,5 +1,5 @@
 """
-Scrape pre-2012 Singapore Parliament data using getHansardReport.
+Scrape Version 1 Singapore Parliament data through 13 August 2012.
 
 This endpoint returns the full sitting report as raw HTML in htmlFullContent,
 including all topics and the attendance list.
@@ -11,376 +11,211 @@ Output: data/all/pre2012_v2/
   speeches.csv, topics.csv, attendance.csv, sittings.csv
 
 Usage:
-    python -m sgparl.pre2012
+    python -m sgparl.pre2012 --date 2012-03-05 --with-events
 """
 
-import json
-import re
-import time
+import argparse
+import hashlib
 import random
+import re
+import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup, Comment, NavigableString
+from bs4 import BeautifulSoup
 
-from sgparl.utils import (
-    _PREFIXES, get_mp_name, count_words_and_characters,
-    calc_number_of_sentences, calc_number_of_syllables,
-)
+from sgparl import cli
+from sgparl.enrich import resolve_role_titles
+from sgparl.legacy import parse_topics_and_speeches
+from sgparl.parse import _EVENT_COLUMNS, _SPEECH_COLUMNS
+from sgparl.utils import _PREFIXES, get_mp_name
 
 BASE_URL = "https://sprs.parl.gov.sg/search"
 OUTPUT_DIR = Path("data/all/pre2012_v2")
-CHECKPOINT = OUTPUT_DIR / ".checkpoint.json"
-
-
-def load_checkpoint():
-    if CHECKPOINT.exists():
-        return json.loads(CHECKPOINT.read_text())
-    return {"done": []}
-
-
-def save_checkpoint(state):
-    CHECKPOINT.write_text(json.dumps(state))
+_SCHEMA = "legacy-v1"
 
 
 def fetch_full_report(date_ddmmyyyy):
-    """Fetch the full sitting report for a pre-2012 date."""
+    """Reject HTTP and application errors before parsing any sitting."""
     url = f"{BASE_URL}/getHansardReport/?sittingDate={date_ddmmyyyy}"
     r = requests.get(url, timeout=60)
+    r.raise_for_status()
     data = r.json()
-    html = data.get("htmlFullContent", "") or ""
+    html = data.get("htmlFullContent") if isinstance(data, dict) else None
+    if not isinstance(html, str) or not html.strip() or data.get("error"):
+        raise ValueError(f"No full report returned for {date_ddmmyyyy}")
     return html, data
 
 
 def parse_attendance(html):
-    """Extract PRESENT and ABSENT MPs from the full report HTML."""
-    text = BeautifulSoup(html, "html.parser").get_text()
-    records = []
-
-    if "PRESENT" not in text:
-        return records
-
-    present_idx = text.index("PRESENT")
-    absent_idx = text.index("ABSENT") if "ABSENT" in text else len(text)
-
-    present_block = text[present_idx:absent_idx]
-    absent_block = text[absent_idx:absent_idx + 2000] if "ABSENT" in text else ""
-
-    name_pattern = re.compile(
-        r"(?:Mr|Mrs|Ms|Mdm|Dr|Prof|Assoc\.?\s*Prof\.?|Er|BG|RAdm|Madam|Encik|Tun|Maj)\s+"
-        r"([^.(]+?)(?:\s*\()",
-        re.IGNORECASE,
-    )
-
-    for name_match in name_pattern.finditer(present_block):
-        name = name_match.group(1).strip()
-        if name and len(name) > 2 and name != "SPEAKER":
-            records.append({"member_name": get_mp_name("Mr " + name) or name, "is_present": True})
-
-    for name_match in name_pattern.finditer(absent_block):
-        name = name_match.group(1).strip()
-        if name and len(name) > 2 and name != "SPEAKER":
-            records.append({"member_name": get_mp_name("Mr " + name) or name, "is_present": False})
-
-    return records
+    """Read the printed roll only. Do not infer attendance from later speeches."""
+    # A full report can concatenate many HTML documents. In particular the
+    # first speaker after the roll often has a constituency in parentheses.
+    member = re.compile(rf"\b(?:{_PREFIXES})\s+[\w. '’‐‑-]+?\s*(?=\()", re.I)
+    heading = re.compile(r"^(present|absent)\b\s*[:–—-]?\s*", re.I)
+    for block in re.split(r"<html\b[^>]*>", html, flags=re.I):
+        if not re.search(r"\bpresent\b", block, re.I):
+            continue
+        soup = BeautifulSoup(block, "html.parser")
+        for tag in soup.find_all(["br", "p", "div", "tr", "li", "h1", "h2", "h3"]):
+            tag.insert_before("\n")
+            tag.insert_after("\n")
+        roll = {}
+        present = None
+        text = soup.get_text(" ", strip=False)
+        text = re.sub(r"(?<=\))\s+(?=(?:present|absent)\b)", "\n", text, flags=re.I)
+        for line in text.splitlines():
+            line = " ".join(line.split())
+            if not line:
+                continue
+            label = heading.match(line)
+            if label:
+                present = label[1].lower() == "present"
+                line = line[label.end():]
+                if not line:
+                    continue
+            if present is None:
+                continue
+            if re.search(r"\)\s*:", line) or not member.match(line):
+                if roll:
+                    break
+                present = None
+                continue
+            for match in member.finditer(line):
+                name = get_mp_name(match[0].strip())
+                if name and name.upper() != "SPEAKER":
+                    roll.setdefault(name, present)
+        if roll:
+            return [{"member_name": n, "is_present": p} for n, p in roll.items()]
+    return []
 
 
 def parse_sitting_metadata(html):
-    """Extract sitting metadata from HTML meta tags."""
-    soup = BeautifulSoup(html[:5000], "html.parser")
-    metas = {m.get("name", ""): m.get("content", "") for m in soup.find_all("meta") if m.get("name")}
+    """Read all dated sections, including reports with only a visible header."""
+    soup = BeautifulSoup(html, "html.parser")
+    tags = {}
+    dates = set()
+    for meta in soup.find_all("meta", attrs={"name": True, "content": True}):
+        key, value = meta["name"].lower(), meta["content"].strip()
+        if not value:
+            continue
+        if key == "sit_date":
+            dates.add(datetime.strptime(value, "%Y-%m-%d").date().isoformat())
+        tags.setdefault(key, value)
+    text = soup.get_text(" ", strip=True)
+    for date in re.findall(r"\bSitting Date:\s*(\d{1,2}-\d{1,2}-\d{4})\b", text, re.I):
+        dates.add(datetime.strptime(date, "%d-%m-%Y").date().isoformat())
+    if len(dates) > 1:
+        raise ValueError(f"Conflicting sitting dates: {sorted(dates)}")
+
+    def number(key, label):
+        if key in tags:
+            return int(tags[key])
+        match = re.search(rf"\b{label} No:\s*(\d+)\b", text, re.I)
+        return int(match[1]) if match else None
+
     return {
-        "parliament": int(metas.get("Parl_No", 0)) if metas.get("Parl_No") else None,
-        "session": int(metas.get("Sess_No", 0)) if metas.get("Sess_No") else None,
-        "volume": int(metas.get("Vol_No", 0)) if metas.get("Vol_No") else None,
+        "date": next(iter(dates), None),
+        "parliament": number("parl_no", "Parliament"),
+        "session": number("sess_no", "Session"),
+        "volume": number("vol_no", "Volume"),
+        "sittings": number("sit_no", "Sitting"),
     }
 
 
-_SPEAKER = re.compile(
-    rf"(?:{_PREFIXES})\.?\s+(?:\(NS\)\s+)?[\w.'’/ \[\]‐‑-]+(?:\s*\([^:]*\))?"
-    r"|The (?:Minister|Deputy|Senior|Prime|Chief|Acting|Parliamentary|Chairman|Speaker)"
-    r"\b[^:]*",
-    re.IGNORECASE,
-)
-_PROCEDURE = re.compile(
-    r"Question (?:proposed|put(?: and (?:agreed to|negatived))?)"
-    r"|Amendment,? by leave,? withdrawn"
-    r"|The sum of .+ ordered to stand part of the .+ Estimates"
-    r"|(?:Sitting|House) (?:suspended|resumed|adjourned).*"
-    r"|Adjourned accordingly at .+|Order for .+ reading read|proc text",
-    re.IGNORECASE,
-)
+def _process_one_date(date, with_events=False):
+    request_date = datetime.strptime(date, "%Y-%m-%d").strftime("%d-%m-%Y")
+    html, envelope = fetch_full_report(request_date)
+    envelope_day = (envelope.get("metadata") or {}).get("sittingDate")
+    if envelope_day and envelope_day != date:
+        received = datetime.strptime(envelope_day, "%d-%m-%Y").date().isoformat()
+        if received != date:
+            raise ValueError(f"Expected {date}, received {received} in response metadata")
+    metadata = parse_sitting_metadata(html)
+    if metadata["date"] != date:
+        raise ValueError(f"Expected {date}, received {metadata['date'] or 'undated HTML'}")
+    topics, speeches, events = parse_topics_and_speeches(html, date, with_events=True)
+    if not topics or not any(e["kind"] != "label" for e in events):
+        raise ValueError("Full report has no recognised content")
+    metadata["source_sha256"] = hashlib.sha256(html.encode("utf-8")).hexdigest()
+    attendance = pd.DataFrame(parse_attendance(html), columns=["member_name", "is_present"])
+    attendance["date"] = date
+    frames = {
+        "sittings": pd.DataFrame([metadata]),
+        "attendance": attendance,
+        "topics": pd.DataFrame(topics),
+        "speeches": (pd.DataFrame(speeches) if speeches else
+                     resolve_role_titles(pd.DataFrame(columns=_SPEECH_COLUMNS))),
+    }
+    if with_events:
+        frames["events"] = pd.DataFrame(events, columns=_EVENT_COLUMNS)
+    return cli._enrich_with_members(frames)
 
 
-def _events(node):
-    """Yield speaker markers, text and paragraph boundaries, including bare HTML."""
-    if isinstance(node, Comment):
-        name = re.sub(r"^MP_NAME\s*:\s*", "", node.strip(), flags=re.I)
-        name = " ".join(name.rstrip(":").split())
-        if _SPEAKER.fullmatch(name):
-            yield "comment", name
-        return
-    if isinstance(node, NavigableString):
-        yield "text", str(node)
-        return
-    if node.name in ("script", "style"):
-        return
-    if node.name in ("b", "strong"):
-        printed = " ".join(node.get_text(" ", strip=True).split())
-        name = printed.rstrip(":").strip()
-        if _SPEAKER.fullmatch(name):
-            sibling = node.next_sibling
-            if isinstance(sibling, NavigableString) and sibling.lstrip().startswith(":"):
-                printed = name + ":"
-            yield "bold", printed
-            return
-    block = node.name in ("body", "p", "div", "br", "li", "tr")
-    if block:
-        yield "break", ""
-    for child in node.children:
-        yield from _events(child)
-    if block:
-        yield "break", ""
+def _select_dates(args):
+    # Preserve the historical command's support for a project-local seed list.
+    path = Path("seeds/dates.csv")
+    seeds = pd.read_csv(path if path.exists() else cli._seeds_path())
+    if not {"Sitting_Date", "Version"}.issubset(seeds):
+        raise ValueError("Seed list must include Sitting_Date and Version")
+    dates = set(seeds.loc[seeds["Version"] == 1, "Sitting_Date"])
+    if args.date:
+        if args.start or args.end:
+            raise ValueError("Use --date or --from/--to separately")
+        rejected = set(args.date) - dates
+        if rejected:
+            raise ValueError(f"Not Version 1 sitting dates: {sorted(rejected)}")
+        dates = set(args.date)
+    for bound in (args.start, args.end):
+        if bound and datetime.strptime(bound, "%Y-%m-%d").date().isoformat() != bound:
+            raise ValueError("Use YYYY-MM-DD for date ranges")
+    dates = [day for day in dates if (not args.start or args.start <= day)
+             and (not args.end or day <= args.end)]
+    if not dates:
+        raise ValueError("No Version 1 sitting dates in range")
+    return sorted(dates, reverse=True)
 
 
-def _legacy_turns(body):
-    """Keep comment attribution alongside printed labels, including mid-topic changes."""
-    speaker = None
-    parts = []
-    paragraph = []
-    for kind, value in _events(body):
-        if kind == "text":
-            paragraph.append(value)
-            continue
-        if kind == "bold" and not value.endswith(":") and "".join(paragraph).strip():
-            # An emphasised mention inside a sentence is not a speaker change.
-            paragraph.append(value)
-            continue
-        line = " ".join("".join(paragraph).split())
-        paragraph.clear()
-        line = re.sub(r"\bColumn:\s*\d+\b", "", line, flags=re.I).strip()
-        if speaker and not parts:
-            # The printed name or just the constituency can be outside the tag.
-            line = re.sub(
-                rf"^(?:{re.escape(speaker)})?\s*(?:\((?!in\s)[^()]+\))?\s*:\s*",
-                "", line, flags=re.I,
-            )
-        if _PROCEDURE.fullmatch(line.strip("[](). ")):
-            if parts:
-                yield speaker, " ".join(parts)
-            speaker, parts = None, []
-        elif speaker and line:
-            parts.append(line)
-        if kind == "break":
-            continue
-        name = value.rstrip(":").strip()
-        if speaker and not parts and kind == "bold" and (
-            name.casefold().split(" (")[0] == speaker.casefold().split(" (")[0]
-            or get_mp_name(name) == get_mp_name(speaker) != ""
-        ):
-            # A printed duplicate may add a constituency or office.
-            continue
-        if parts:
-            yield speaker, " ".join(parts)
-        speaker, parts = name, []
-    if parts:
-        yield speaker, " ".join(parts)
+def main(argv=()):
+    parser = argparse.ArgumentParser(description="Fetch Version 1 sittings through August 2012")
+    parser.add_argument("--date", nargs="+", metavar="YYYY-MM-DD")
+    parser.add_argument("--from", dest="start", metavar="YYYY-MM-DD")
+    parser.add_argument("--to", dest="end", metavar="YYYY-MM-DD")
+    parser.add_argument("--output", type=Path, default=OUTPUT_DIR)
+    parser.add_argument("--with-events", action="store_true", help="Write source events to events.csv")
+    args = parser.parse_args(argv)
+    tables = ["speeches", "topics", "attendance", "sittings"]
+    if args.with_events:
+        tables.append("events")
+    try:
+        dates = _select_dates(args)
+        if (args.output / ".checkpoint.json").exists():
+            raise ValueError("Old checkpoint cannot verify CSV integrity. Use a new --output directory.")
+        done = cli._resume(args.output, tables, schema=_SCHEMA)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot start legacy export: {exc}", file=sys.stderr)
+        return 2
 
-
-def parse_topics_and_speeches(html, date):
-    """Parse all topics and speeches from the full report HTML."""
-    blocks = re.split(r"<html\b[^>]*>", html, flags=re.I)
-
-    all_topics = []
-    all_speeches = []
-    topic_order = 0
-
-    for block in blocks:
-        if not block.strip():
-            continue
-
-        block_html = "<html>" + block
-        soup = BeautifulSoup(block_html, "html.parser")
-
-        metas = {m.get("name", ""): m.get("content", "") for m in soup.find_all("meta") if m.get("name")}
-        title = metas.get("Title", "")
-        section = metas.get("Sect_Name", "")
-
-        # Skip header/attendance blocks (no Title)
-        if not title and not section:
-            body = soup.find("body")
-            if not body:
-                continue
-            bold_tags = [
-                b.get_text(strip=True) for b in body.find_all(["b", "strong"])
-                if len(b.get_text(strip=True)) > 5
-            ]
-            if not bold_tags:
-                continue
-            title = bold_tags[0] if bold_tags else "Unknown"
-
-        topic_order += 1
-        topic_id = f"{date}-T-{topic_order:03d}"
-
-        section_type = ""
-        if section:
-            section_map = {
-                "ORAL ANSWERS TO QUESTIONS": "OA",
-                "WRITTEN ANSWERS TO QUESTIONS": "WA",
-                "BILLS": "BI",
-                "MOTIONS": "MO",
-                "MINISTERIAL STATEMENTS": "MI",
-                "BUDGET": "BU",
-            }
-            for key, val in section_map.items():
-                if key in section.upper():
-                    section_type = val
-                    break
-            if not section_type:
-                section_type = section[:2].upper()
-
-        all_topics.append({
-            "topic_id": topic_id,
-            "date": date,
-            "topic_order": topic_order,
-            "title": title[:200],
-            "section_type": section_type,
-        })
-
-        body = soup.find("body")
-        if not body:
-            continue
-
-        for i, (speaker_raw, segment_text) in enumerate(_legacy_turns(body)):
-            # Keep the original typography in the source column. The shared
-            # name parser expects ASCII hyphens, including in old scans.
-            parsed_name = get_mp_name(re.sub("[‐‑]", "-", speaker_raw))
-            wc = count_words_and_characters(segment_text)
-
-            all_speeches.append({
-                "date": date,
-                "speech_id": f"{topic_id}-S-{i+1:05d}",
-                "topic_id": topic_id,
-                "speech_order": i + 1,
-                "member_name_original": speaker_raw,
-                "member_name": parsed_name,
-                "text": segment_text,
-                "num_words": wc[0],
-                "num_characters": wc[1],
-                "num_sentences": calc_number_of_sentences(segment_text),
-                "num_syllables": calc_number_of_syllables(segment_text),
-                "is_chairing": False,
-                "is_appointment": False,
-                "is_noise": False,
-            })
-
-    return all_topics, all_speeches
-
-
-def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    dates_df = pd.read_csv(Path("seeds/dates.csv"))
-    pre2012_dates = sorted(
-        dates_df[dates_df["Version"] == 1]["Sitting_Date"].tolist(),
-        reverse=True,
-    )
-    print(f"Pre-2012 sitting dates: {len(pre2012_dates)}", flush=True)
-
-    state = load_checkpoint()
-    done = set(state["done"])
-    remaining = [d for d in pre2012_dates if d not in done]
-    print(f"Done: {len(done)}, Remaining: {len(remaining)}", flush=True)
-
-    speeches_file = OUTPUT_DIR / "speeches.csv"
-    topics_file = OUTPUT_DIR / "topics.csv"
-    attendance_file = OUTPUT_DIR / "attendance.csv"
-    sittings_file = OUTPUT_DIR / "sittings.csv"
-
-    speeches_header = not speeches_file.exists()
-    topics_header = not topics_file.exists()
-    att_header = not attendance_file.exists()
-    sit_header = not sittings_file.exists()
-
-    total_speeches = 0
-    total_topics = 0
-
-    for i, date in enumerate(remaining):
-        parts = date.split("-")
-        date_ddmmyyyy = f"{parts[2]}-{parts[1]}-{parts[0]}"
-
+    remaining = [day for day in dates if day not in done]
+    print(f"Version 1 dates: {len(dates)}, remaining: {len(remaining)}", flush=True)
+    errors = 0
+    for i, date in enumerate(remaining, 1):
         try:
-            html, raw_data = fetch_full_report(date_ddmmyyyy)
-
-            if not html or len(html) < 100:
-                done.add(date)
-                continue
-
-            metadata = parse_sitting_metadata(html)
-            att_records = parse_attendance(html)
-            topics, speeches = parse_topics_and_speeches(html, date)
-
-            if speeches:
-                cols = [
-                    "date", "speech_id", "topic_id", "speech_order",
-                    "member_name_original", "member_name", "text",
-                    "num_words", "num_characters", "num_sentences",
-                    "num_syllables", "is_chairing", "is_appointment", "is_noise",
-                ]
-                pd.DataFrame(speeches)[cols].to_csv(
-                    speeches_file, mode="a", header=speeches_header, index=False
-                )
-                speeches_header = False
-
-            if topics:
-                pd.DataFrame(topics).to_csv(
-                    topics_file, mode="a", header=topics_header, index=False
-                )
-                topics_header = False
-
-            if att_records:
-                att_df = pd.DataFrame(att_records)
-                att_df["date"] = date
-                att_df.to_csv(
-                    attendance_file, mode="a", header=att_header, index=False
-                )
-                att_header = False
-
-            sit_row = {
-                "date": date,
-                "parliament": metadata.get("parliament"),
-                "session": metadata.get("session"),
-                "volume": metadata.get("volume"),
-            }
-            pd.DataFrame([sit_row]).to_csv(
-                sittings_file, mode="a", header=sit_header, index=False
-            )
-            sit_header = False
-
-            total_speeches += len(speeches)
-            total_topics += len(topics)
-            done.add(date)
-
-            if (i + 1) % 20 == 0:
-                state = {"done": sorted(done)}
-                save_checkpoint(state)
-                print(
-                    f"  [{i+1}/{len(remaining)}] {date}: {len(topics)} topics, "
-                    f"{len(speeches)} speeches, {len(att_records)} attendance | "
-                    f"cumulative: {total_speeches:,} speeches",
-                    flush=True,
-                )
-
-            time.sleep(random.uniform(0.5, 1.0))
-
-        except Exception as e:
-            print(f"  [{i+1}/{len(remaining)}] {date}: ERROR - {e}", flush=True)
-
-    state = {"done": sorted(done)}
-    save_checkpoint(state)
-    print(f"\nDone! {total_speeches:,} speeches, {total_topics:,} topics", flush=True)
+            frames = _process_one_date(date, with_events=args.with_events)
+            cli.append_csv(frames, args.output, schema=_SCHEMA)
+            print(f"[{i}/{len(remaining)}] {date}: {len(frames['topics'])} topics, "
+                  f"{len(frames['speeches'])} speeches", flush=True)
+        except Exception as exc:
+            errors += 1
+            print(f"[{i}/{len(remaining)}] {date}: ERROR - {exc}", flush=True)
+        time.sleep(random.uniform(0.5, 1.0))
+    if errors:
+        print(f"Failed dates: {errors}. Rerun the command to retry.", file=sys.stderr)
+    return int(bool(errors))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

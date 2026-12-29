@@ -7,7 +7,7 @@ to auditors without including them in an MP's word count.
 from dataclasses import dataclass
 import re
 
-from bs4 import Comment, NavigableString
+from bs4 import Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
 from sgparl.utils import _PREFIXES
 
@@ -35,6 +35,13 @@ _PROCEDURE = re.compile(
     r"Adjourned accordingly|Debate (?:resumed|adjourned)|Committee (?:rose|resumed)|"
     r"The following questions were moved|at \d+[.:]\d+ [ap]m until|\[?\(proc text\))", re.I)
 _QUESTION = re.compile(r"^(?:asked|to ask)\b", re.I)
+_INTRO = re.compile(
+    r"^The following (questions?) stood in the name of\s+(.+?)\s*[-–—−:]*$", re.I)
+_NUMBERED_QUESTION = re.compile(r"^\d{1,4}[.)]?\s*to ask\b", re.I)
+_IN_TEXT = re.compile(
+    r"\b(?:said|says|told|asked|noted|replied|has|had|will|is|was|made|raised|gave|"
+    r"stated|mentioned|proposed|explained|wrote|pointed|added|announced|suggested|"
+    r"shared|should|would)\b", re.I)
 _LANGUAGE = re.compile(r"^\(In (Mandarin|Malay|Tamil|English|Chinese)\)\s*:?\s*", re.I)
 _LIST = re.compile(r"^\s*(?:\d{1,4}[.)]?\s*)?")
 _CUT_MOTION = re.compile(
@@ -44,8 +51,10 @@ _CUT_MOTION = re.compile(
 _MOVE_ONLY = re.compile(
     r'^(?:(?:Mr |Mdm |Madam )?(?:Chair(?:man|person)?|Deputy Chairman|Madam|Sir),?\s*)?'
     r'I (?:beg to )?move[,:. ]*$', re.I)
-_NOTE = re.compile(r"^\[(?:Laughter|Applause|Interruption|Interjections?|Hear,? hear|"
-                   r".+ in the Chair|Please refer to .+?)[. !]*\]$", re.I)
+_CHAMBER = re.compile(
+    r'\[(?:Laughter|Applause|Interruption|Interjections?|Hear,? hear|'
+    r'Hon\.?\s+Members\s+say\s+["“]?(?:aye|no)["”]?)[. !]*\]', re.I)
+_NOTE = re.compile(r"\[(?:[^\]]+ in the Chair|Please refer to [^\]]+?)\]", re.I)
 
 
 def _space(text):
@@ -69,6 +78,30 @@ def _turns(runs):
     yield runs[start:]
 
 
+def _split_chamber(line):
+    """Separate bracketed chamber events without losing formatting on either side."""
+    raw = "".join(run[0] for run in line)
+    start = 0
+    for match in _CHAMBER.finditer(raw):
+        if _space(raw[start:match.start()]):
+            yield _slice_runs(line, start, match.start())
+        yield [(match[0], False, False)]
+        start = match.end()
+    if _space(raw[start:]):
+        yield _slice_runs(line, start, len(raw)) if start else line
+
+
+def _slice_runs(line, start, end):
+    offset = 0
+    result = []
+    for value, bold, italic in line:
+        stop = offset + len(value)
+        if offset < end and stop > start:
+            result.append((value[max(start-offset, 0):end-offset], bold, italic))
+        offset = stop
+    return result
+
+
 def _blocks(root):
     """Flatten each text node once. Do not insert spaces inside split words."""
     runs = []
@@ -78,20 +111,21 @@ def _blocks(root):
     def flush():
         nonlocal paragraph
         if runs and _space("".join(r[0] for r in runs)):
-            for line in _turns(runs):
-                paragraph += 1
-                yield paragraph, source, line
+            for turn in _turns(runs):
+                for line in _split_chamber(turn):
+                    paragraph += 1
+                    yield paragraph, source, line
         runs.clear()
 
     def walk(node, bold=False, italic=False):
         nonlocal source
-        if isinstance(node, Comment):
+        if isinstance(node, (Comment, Declaration, Doctype, ProcessingInstruction)):
             return
         if isinstance(node, NavigableString):
             runs.append((str(node), bold, italic))
             return
         tag = node.name
-        if tag in {"script", "style", "template", "noscript"}:
+        if tag in {"head", "script", "style", "template", "noscript"}:
             return
         if tag == "br":
             yield from flush()
@@ -140,7 +174,7 @@ def _label(runs, raw):
     if candidate:
         # A colon can be inside, outside or styled with the label.
         name = candidate.partition(":")[0].strip()
-        if _is_label(name) and short.startswith(name):
+        if _is_label(name) and short.startswith(name) and not _IN_TEXT.search(name):
             tail = short[len(name):].lstrip()
             if not tail or tail.startswith(":") or _QUESTION.match(tail):
                 return name, tail.removeprefix(":").strip(), "printed"
@@ -151,10 +185,7 @@ def _label(runs, raw):
     if plain:
         name, tail = plain.groups()
         name = name.strip()
-        if (_is_label(name) and "," not in name and
-                not re.search(r"\b(?:said|says|told|asked|noted|replied|has|had|will|is|was|"
-                              r"made|raised|gave|stated|mentioned|proposed|explained|wrote|"
-                              r"pointed|added|announced|suggested|shared|should|would)\b", name, re.I)
+        if (_is_label(name) and "," not in name and not _IN_TEXT.search(name)
                 and not re.search(r"\d$", name)):
             return name, tail.strip(), "plain"
     return "", raw, ""
@@ -179,18 +210,21 @@ def iter_events(soup, *, budget=False):
     group = 0
     start = True
     after_heading = False
+    introduced = ""
+    multiple = False
     for n, tag, runs in _blocks(soup):
         raw = _space("".join(t[0] for t in runs))
         emphasis = all(b or i or not _space(s) for s, b, i in runs)
         label, body, attribution = _label(runs, raw)
         if tag == "tr":
             yield Event(n, raw, "table", raw, heading=heading)
+            introduced = ""
             start = True
             continue
         if _TIME.fullmatch(raw) or _PAGE.fullmatch(raw):
             yield Event(n, raw, "time" if _TIME.fullmatch(raw) else "page", raw, heading=heading)
             continue
-        if _NOTE.fullmatch(raw):
+        if _NOTE.fullmatch(raw) or _CHAMBER.fullmatch(raw):
             yield Event(n, raw, "stage", raw, heading=heading)
             # A change of presiding officer can interrupt a member mid-speech
             # (7 May 2024). It ends the old chair's turn, not the member's.
@@ -198,10 +232,31 @@ def iter_events(soup, *, budget=False):
                 current = language = ""
                 start = True
             continue
+        # An absent member's tabled question can be introduced on a
+        # separate procedural line. Keep printed evidence of that linkage.
+        intro = _INTRO.fullmatch(raw)
+        if intro and _is_label(intro[2]):
+            introduced = intro[2]
+            multiple = intro[1].lower() == "questions"
+            current = language = ""
+            start = True
+            yield Event(n, raw, "procedure", raw, heading=heading)
+            continue
+        if not label and _NUMBERED_QUESTION.match(raw):
+            if not introduced:
+                current = language = ""
+                start = True
+                yield Event(n, raw, "unattributed", raw, heading=heading)
+                continue
+            label, body, attribution = introduced, _LIST.sub("", raw), "introduced"
+            if not multiple:
+                introduced = ""
+        elif label or _PROCEDURE.match(raw) or _HEAD.match(raw):
+            introduced = ""
         if not label and _PROCEDURE.match(raw):
             yield Event(n, raw, "procedure", raw, heading=heading)
             if not re.match(r"^(?:\[\(proc text\)\s*)?Question proposed\b", raw, re.I):
-                current = language = ""
+                current = language = heading = ""
             start = True
             continue
         if not label and ((tag.startswith("h") and tag[1:].isdigit()) or
@@ -209,6 +264,7 @@ def iter_events(soup, *, budget=False):
                           (emphasis and len(raw) <= 220 and
                            (budget or raw.isupper()) and not raw.endswith((".", "?", "!")))):
             heading = raw
+            introduced = ""
             yield Event(n, raw, "heading", raw, heading=heading)
             # One COS turn can span several subject headings. Distinguish
             # this weaker inference from a printed label. A new head, major
@@ -221,6 +277,16 @@ def iter_events(soup, *, budget=False):
             start = True
             continue
         if label:
+            # Some older Hansard labels place "(In Mandarin)" before the
+            # colon. Store it as language evidence, not part of the name.
+            suffix = re.search(r"\s+(\(In (?:Mandarin|Malay|Tamil|English|Chinese)\))$", label, re.I)
+            if suffix:
+                label, body = label[:suffix.start()], suffix[1] + " " + body
+            # A cut heading does not name the chair's intervention or the
+            # ensuing ministerial reply. The original heading event remains.
+            if budget and (_CHAIR.fullmatch(label) or re.search(
+                    r"\b(?:Minister|Parliamentary Secretary|Leader of the House)\b", label, re.I)):
+                heading = ""
             after_heading = False
             if label != current or _QUESTION.match(body):
                 start = True
@@ -244,7 +310,7 @@ def iter_events(soup, *, budget=False):
         if match:
             language = match[1]
             body = body[match.end():].strip()
-        body = re.sub(r"^\[Please refer to (?:the )?Vernacular Speech\.?\]\s*", "", body, flags=re.I)
+        body = re.sub(r"^\[Please refer to [^\]]*?Vernacular Speech\.?\]\s*", "", body, flags=re.I)
         if not body:
             yield Event(n, raw, "note", raw, heading=heading, language=language)
             continue

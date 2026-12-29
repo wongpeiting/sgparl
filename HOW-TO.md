@@ -7,7 +7,7 @@ A step-by-step guide. All commands are run from Terminal, inside the project fol
 ### 1. Open Terminal and go to the project folder
 
 ```bash
-cd ~/singapore-parliament-speeches
+cd ~/sgparl
 ```
 
 ### 2. Install dependencies
@@ -16,7 +16,7 @@ cd ~/singapore-parliament-speeches
 pip install -r requirements.txt
 ```
 
-This installs four Python packages: `requests` (to call the API), `beautifulsoup4` (to parse HTML), `pandas` (to structure the data), and `nltk` (for text metrics like syllable counts). You only need to do this once.
+This installs the runtime packages `requests` (to call the API), `beautifulsoup4` (to parse HTML), `pandas` (to structure the data), and `nltk` (for text metrics like syllable counts), along with `pytest` for tests. You only need to do this once.
 
 ### 3. Update the list of sitting dates
 
@@ -32,21 +32,11 @@ This checks every weekday from the last known sitting to today against the Parli
 
 ## Scraping speeches
 
-> **API migration note (sprs3).** Parliament retired the old
-> `getHansardReport` endpoint the main scraper used to call — it now returns
-> HTTP 500 for every date. The scraper was rewritten against the current sprs3
-> POST endpoints (`searchResult` to list a sitting's reports, `getHansardTopic`
-> to fetch each report's text). Two knock-on effects for post-2012 data:
->
-> - **`attendance.csv` is empty** — the roll-call attendance list is no longer
->   exposed by the API. (Speeches, topics and sittings are unaffected.)
-> - **`sittings.csv` has no `datetime`/`duration_hours`** — the sitting start
->   time is not exposed either, so these are left blank.
->
-> Everything that matters for speech analysis — who said what, party, gender,
-> word/sentence counts — is fully recovered.
+Check the Version column of `seeds/dates.csv`. Version 1 includes the March 2012 Committee of Supply and runs through 13 August 2012. Version 2 starts on 10 September 2012. Split a range that spans both formats.
 
-### Post-2012 sittings (main scraper)
+Both commands support `--with-events`. Store each format in its own new directory. Rerun the command there to resume. Keep the hidden `.sgparl.json` manifest with the CSVs. If a resume check fails, preserve that export for investigation and choose a new directory.
+
+### Modern sittings (Version 2)
 
 You need to know the date Parliament sat. Dates are always in `YYYY-MM-DD` format.
 
@@ -71,42 +61,30 @@ python -m sgparl --from 2012-09-01 --to 2026-12-31 --workers 5 --fresh
 python -m sgparl --date 2026-04-08 --output my-folder/
 
 # Get JSON instead of CSV (or both)
-python -m sgparl --date 2026-04-08 --format json
+python -m sgparl --date 2026-04-08 --format json --output data/json-export
 python -m sgparl --date 2026-04-08 --format both
 ```
 
 This creates four CSV files in the output folder: `speeches.csv`, `topics.csv`, `attendance.csv`, `sittings.csv`.
 
-### Pre-2012 sittings (standalone scraper)
+JSON-only runs keep a hidden CSV checkpoint under `.sgparl-json/`.
 
-The main scraper only works for post-2012 dates (the sprs3 API). For older sittings (1955-2011), use:
+### Historical sittings (Version 1)
 
 ```bash
-python -m sgparl.pre2012
+python -m sgparl.pre2012 --date 2012-03-05 --with-events --output data/old-cos
 ```
 
-This uses the `getHansardReport` endpoint and parses the raw HTML. Uses HTML comments as the primary speaker source, with bold tags as fallback. Takes ~5 hours for all 1,333 pre-2012 sitting dates. Checkpoints every 20 dates, so you can interrupt and resume.
+With no arguments this command attempts all Version 1 dates and writes to `data/all/pre2012_v2/`. If the legacy endpoint fails, check for missing dates before analysis. The output includes recognised report headers, speech rows, roll calls where available, and sitting metadata. With `--with-events`, inspect `events.csv` for heading changes, unattributed text and procedures.
 
-Output goes to `data/all/pre2012_v2/`.
-
-### Re-parsing names without rescraping
-
-If you improve the name parser or role-title resolver, you don't need to rescrape — just re-run the parser on the existing data:
+### Re-parsing names and roles
 
 ```bash
-# Reparse the combined dataset
-python -m sgparl.reparse
-
-# Reparse a specific file
-python -m sgparl.reparse data/all/speeches_post2012.csv
-
-# Reparse all speech CSVs and rebuild speeches_all.csv
+python -m sgparl.reparse data/old-cos/speeches.csv --output data/review.csv
 python -m sgparl.reparse --all
 ```
 
-This re-applies `get_mp_name()` (from `sgparl/utils.py`) to every row's `member_name_original` column, then runs role-title resolution (from `sgparl/enrich.py`). The raw `member_name_original` is never modified — only `member_name`, `is_appointment`, and `is_chairing` are updated.
-
----
+The first command writes a copy. The second rebuilds the combined speeches from default paths and leaves source exports intact. For custom input paths and overlap checks see [the README](README.md#re-parsing-names-and-combining-exports). Fresh extraction is necessary to repair a missing speaker or a split speech.
 
 ## Understanding the output files
 
@@ -119,7 +97,7 @@ This is the main file. One row per speech paragraph.
 | `date` | Sitting date | 2026-04-08 |
 | `speech_id` | Unique ID for each speech | 2026-04-08-T-001-S-00002 |
 | `topic_id` | Which topic this speech belongs to | 2026-04-08-T-001 |
-| `speech_order` | Order of speech in the sitting | 2 |
+| `speech_order` | Order within a topic for Version 1, or within the sitting for Version 2 | 2 |
 | `member_name_original` | Raw name from Hansard (never modified) | The Minister for Health (Mr Ong Ye Kung) |
 | `member_name` | Cleaned name | Ong Ye Kung |
 | `text` | What they said | Mr Speaker, Sir, my response today... |
@@ -133,9 +111,7 @@ This is the main file. One row per speech paragraph.
 | `is_appointment` | Speech in official capacity (minister, PM, etc.)? | True |
 | `is_noise` | Not a real speech (interjection, procedural marker)? | False |
 
-**`is_chairing`**: `True` for Deputy Speaker chairing utterances (tagged `[Deputy Speaker ... in the Chair]` in Hansard) and "The Chairman" speeches during Committee proceedings. Filter these out for MP activity analysis.
-
-**`is_appointment`**: `True` for any speech made as PM, Minister, Minister of State, Parliamentary Secretary, Deputy PM, Chief Minister, or committee chair. Use `df[~df['is_appointment']]` for backbench-only analysis. Note that some ministers speak in general debate without their title — these are NOT flagged, so `is_appointment` undercounts by ~10-20%.
+Look at `appointment_source` alongside `is_appointment`. A later bare name matching a previously titled official in the same topic can be marked `inferred`. Confirm that the person is still speaking in that capacity. Blank fields are unresolved.
 
 ### topics.csv
 
@@ -159,21 +135,11 @@ One row per topic discussed.
 
 ### attendance.csv
 
-One row per MP per sitting. Post-2012 only.
-
-| Column | What it is | Example |
-|--------|-----------|---------|
-| `date` | Sitting date | 2026-04-08 |
-| `member_name` | MP name | Pritam Singh |
-| `is_present` | Whether they attended (corrected) | True |
-| `party` | Political party | WP |
-| `gender` | M or F | M |
-
-**Attendance correction**: The raw Hansard attendance list is a roll call at the start of the sitting. If an MP gave a speech that day but was marked absent (this happens for 22% of all absences, mostly ministers arriving late from Cabinet), `is_present` is overridden to `True`.
+A row records a recognised entry on the historical roll where available. The parser preserves the recorded `is_present` value. A written answer or a speech cannot change it. Modern exports generally have no roll call.
 
 ### sittings.csv
 
-One row per sitting (metadata). Post-2012 only.
+One row per sitting. The fields available depend on the source version.
 
 | Column | What it is | Example |
 |--------|-----------|---------|
@@ -188,22 +154,7 @@ One row per sitting (metadata). Post-2012 only.
 
 ---
 
-## The full dataset (data/all/)
-
-The `data/all/` folder contains the merged full-history dataset:
-
-| File | Coverage | Rows |
-|------|----------|------|
-| `speeches_all.csv` | 1955-2026 | ~906K |
-| `topics_all.csv` | 1955-2026 | ~38K |
-| `speeches_post2012.csv` | 2011-2026 | ~104K |
-| `pre2012_v2/speeches.csv` | 1955-2011 | ~144K |
-| `sittings_post2012.csv` | 2012-2026 | 414 |
-| `attendance_post2012.csv` | 2012-2026 | ~42K |
-
-`speeches_all.csv` is built by merging the pre-2012 and post-2012 files. Run `python -m sgparl.reparse --all` to rebuild it after any changes.
-
----
+The combined file covers only the dates available in your input CSVs. Compare exported dates to the seeds and check original records for missing days.
 
 ## Common tasks
 
@@ -214,31 +165,13 @@ The `data/all/` folder contains the merged full-history dataset:
 3. Filter `member_name` for the minister
 4. Search the `text` column for your keyword
 
-### "How much did each party speak this sitting?"
+### Review party and member word counts
 
-1. Open `speeches.csv`
-2. Create a pivot table: rows = `party`, values = sum of `num_words`
+Join speeches to topics on `topic_id`. For floor activity, exclude written answers and review procedural, chair and appointment flags. Check inferred roles, unknown party values and long unassigned passages before comparing MPs. One speech row need not be one intervention or one filed cut.
 
-### "Who was absent?"
+### Review attendance
 
-1. Open `attendance.csv`
-2. Filter `is_present` = False
-
-The attendance data is already corrected — MPs who spoke but were marked absent have been overridden to present.
-
-### "Separate backbencher activity from ministerial activity"
-
-Use the `is_appointment` column:
-
-```python
-# Backbench speeches only
-backbench = df[~df['is_appointment']]
-
-# Ministerial/appointment speeches only
-frontbench = df[df['is_appointment']]
-```
-
-Note: some MPs transition between backbencher and minister within a parliament. The `is_appointment` flag is per-speech, not per-MP, so it correctly handles these transitions.
+Cross-check printed absences against the official record. An empty attendance file says nothing about an individual MP’s presence.
 
 ### "Who is 'The Chairman'?"
 
@@ -256,7 +189,7 @@ python -m sgparl --from 2025-09-01 --to 2026-04-18 --output data/15th-parliament
 
 ### "No module named sgparl"
 
-You're not in the right folder. Run `cd ~/singapore-parliament-speeches`.
+You're not in the right folder. Run `cd ~/sgparl`.
 
 ### "No sitting dates found for the given range"
 
@@ -276,14 +209,6 @@ This happens for:
 - Anonymous interjections ("An hon. Member") → flagged `is_noise = True`
 - Procedural markers ("ADJOURNMENT", "(Motion)") → flagged `is_noise = True`
 
-### Colons are missing from speech text
+### A speech is missing or unexpectedly short
 
-The scraper strips all colons from speech text (inherited from the upstream project). Ratios like "1:20" become "1 20". Check the original Hansard to confirm before quoting.
-
-### Lots of very short "speeches" (2-3 words)
-
-The Speaker calling on the next MP ("Mr Yip.", "Please proceed.") is captured as a speech row. Filter with `df[df['num_words'] > 3]`.
-
-### The warnings about "parse error at paragraph"
-
-Harmless. Some topics have non-standard HTML. The scraper skips those paragraphs. Actual speech content is unaffected.
+Inspect `events.csv` in topic and event order. Compare speaker labels, heading changes, notes, tables and unassigned blocks with the original Hansard. An interruption can be a genuine short contribution.

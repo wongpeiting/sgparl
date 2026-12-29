@@ -1,16 +1,17 @@
 # sgparl/cli.py
 import argparse
+import csv
 import json
 import os
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
-from datetime import datetime, timedelta
-
 from sgparl import api
-from sgparl.api import fetch, check_sitting, NoSittingError
+from sgparl.api import fetch, check_sitting, NoSittingError, IncompleteSittingError
 from sgparl.enrich import resolve_role_titles
 from sgparl.parse import (
     extract_adjournment_time, parse_attendance, parse_debate, parse_sittings, parse_topics,
@@ -76,39 +77,11 @@ def _enrich_with_members(dataframes):
 
 
 def _correct_attendance(dataframes):
-    """Cross-check attendance against speeches and fix false absences.
+    """Compatibility hook. Preserve the original roll call, even for speakers.
 
-    The Hansard attendance list appears to be a roll call at the start of
-    the sitting. Ministers and MPs who arrive after roll call are marked
-    absent even if they speak later. We override is_present to True for
-    any MP who gave a speech that day.
+    Written answers, for example, can be filed without attending the sitting.
+    Analysis of speaking activity belongs in a separate derived measure.
     """
-    if "attendance" not in dataframes or "speeches" not in dataframes:
-        return dataframes
-
-    att = dataframes["attendance"]
-    speeches = dataframes["speeches"]
-    if att.empty or speeches.empty:
-        return dataframes
-
-    # Build set of (member_name, date) pairs where the MP spoke
-    spoke_pairs = set(
-        speeches[["member_name", "date"]].apply(tuple, axis=1)
-    )
-
-    # Override: if MP spoke that day, they were present
-    original_absent = (~att["is_present"]).sum()
-    att["is_present"] = att.apply(
-        lambda row: True if (row["member_name"], row["date"]) in spoke_pairs else row["is_present"],
-        axis=1,
-    )
-    corrected_absent = (~att["is_present"]).sum()
-    flipped = original_absent - corrected_absent
-
-    if flipped > 0:
-        print(f"  Attendance corrected: {flipped} absent record(s) overridden by speech data")
-
-    dataframes["attendance"] = att
     return dataframes
 
 
@@ -168,7 +141,12 @@ def update_seeds():
     for i, date in enumerate(weekdays):
         if date in known_dates:
             continue
-        has_sitting = check_sitting(date)
+        # Never advance the latest known date past an unverified day. Leave
+        # the seed file intact so a subsequent scan retries the whole gap.
+        try:
+            has_sitting = check_sitting(date, strict=True)
+        except IncompleteSittingError as exc:
+            sys.exit(f"{exc}. Seeds unchanged. Re-run --update-seeds.")
         if has_sitting:
             new_dates.append(date)
             print(f"  Found sitting: {date}")
@@ -187,7 +165,7 @@ def update_seeds():
     })
     updated_df = pd.concat([seed_df, new_rows], ignore_index=True)
     updated_df = updated_df.sort_values("Sitting_Date").drop_duplicates(subset="Sitting_Date")
-    updated_df.to_csv(seeds_file, index=False)
+    _atomic_write(seeds_file, lambda f: updated_df.to_csv(f, index=False))
 
     print(f"\nAdded {len(new_dates)} new sitting date(s) to {seeds_file}")
     for d in new_dates:
@@ -211,19 +189,90 @@ def save_output(dataframes, output_dir, fmt):
             print(f"  Saved {path} ({len(df)} rows)")
 
 
-def append_csv(dataframes, output_dir):
-    """Append each DataFrame to its CSV, writing the header only for new files.
+_MANIFEST = ".sgparl.json"
+_TABLES = ("sittings", "attendance", "topics", "speeches", "events")
 
-    Roll back this sitting on a write error or keyboard interrupt. Write
-    sittings.csv last so a partial export doesn't mark a date as complete.
+
+def _atomic_write(path, write):
+    """Publish a complete file in one rename, leaving any prior file intact."""
+    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                            newline="", delete=False) as tmp:
+        try:
+            write(tmp)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def _header(path):
+    with path.open(encoding="utf-8", newline="") as stream:
+        return next(csv.reader(stream), [])
+
+
+def _resume(output_dir, tables, *, schema="modern-v1"):
+    """Verify all tables against the last committed date before resuming.
+
+    A sitting can genuinely have no speeches. File sizes and ordered headers
+    catch truncation or incompatible schemas without guessing from empty rows.
     """
-    os.makedirs(output_dir, exist_ok=True)
+    folder = Path(output_dir)
+    manifest = folder / _MANIFEST
+    existing = {key for key in _TABLES if (folder / f"{key}.csv").exists()}
+    if not manifest.exists():
+        if existing:
+            raise ValueError(f"Unversioned CSV files in {folder}. Use a new --output directory.")
+        return set()
+
+    state = json.loads(manifest.read_text(encoding="utf-8"))
+    if (not isinstance(state, dict) or state.get("schema") != schema
+            or not isinstance(state.get("tables"), dict)
+            or set(state["tables"]) != set(tables) or existing != set(tables)):
+        raise ValueError(f"Incompatible or incomplete export in {folder}. Use a new --output directory.")
+    for key, spec in state["tables"].items():
+        path = folder / f"{key}.csv"
+        if (not isinstance(spec, dict) or path.stat().st_size != spec.get("bytes")
+                or _header(path) != spec.get("columns")):
+            raise ValueError(f"Modified or incomplete table {path}. Check the export before resuming.")
+    dates = state.get("dates")
+    if not isinstance(dates, list) or not all(isinstance(d, str) for d in dates):
+        raise ValueError(f"Invalid date list in {manifest}")
+    with (folder / "sittings.csv").open(encoding="utf-8", newline="") as stream:
+        recorded = [row.get("date") for row in csv.DictReader(stream)]
+    if len(set(dates)) != len(dates) or len(recorded) != len(dates) or set(recorded) != set(dates):
+        raise ValueError(f"Inconsistent sitting dates in {manifest}")
+    return set(dates)
+
+
+def append_csv(dataframes, output_dir, *, schema=None):
+    """Commit one sitting or roll back all writes, including on interruption.
+
+    Both importers supply a versioned schema. A process killed before the
+    manifest rename will leave a detectable size mismatch on the next run.
+    """
+    folder = Path(output_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    if schema:
+        dates = _resume(folder, dataframes, schema=schema)
+        day = dataframes["sittings"]["date"].item()
+        if day in dates or any(not df["date"].eq(day).all() for df in dataframes.values()):
+            raise ValueError(f"Duplicate or inconsistent sitting date {day}")
+        dates.add(day)
     offsets = {}
+    specs = {}
     try:
         for name in sorted(dataframes, key=lambda key: key == "sittings"):
-            path = Path(output_dir) / f"{name}.csv"
-            offsets[path] = path.stat().st_size if path.exists() else None
-            dataframes[name].to_csv(path, mode="a", header=not offsets[path], index=False)
+            frame = dataframes[name]
+            path = folder / f"{name}.csv"
+            exists = path.exists()
+            if exists and _header(path) != list(frame.columns):
+                raise ValueError(f"Column mismatch in {path}. Use a new --output directory.")
+            offsets[path] = path.stat().st_size if exists else None
+            frame.to_csv(path, mode="a", header=not exists, index=False)
+            specs[name] = {"bytes": path.stat().st_size, "columns": list(frame.columns)}
+        if schema:
+            state = {"schema": schema, "dates": sorted(dates), "tables": specs}
+            _atomic_write(folder / _MANIFEST, lambda f: json.dump(state, f))
     except (Exception, KeyboardInterrupt):
         for path, offset in offsets.items():
             if offset is None:
@@ -233,24 +282,14 @@ def append_csv(dataframes, output_dir):
         raise
 
 
-def _already_scraped_dates(output_dir, table="speeches.csv"):
-    """Dates already present in a previously exported table."""
-    path = os.path.join(output_dir, table)
-    if not os.path.exists(path):
-        return set()
-    try:
-        return set(pd.read_csv(path, usecols=["date"])["date"].astype(str).unique())
-    except (ValueError, OSError) as exc:
-        raise ValueError(f"Cannot resume from {path}: {exc}") from exc
-
-
 def _process_one_date(date, *, with_events=False):
-    """Fetch, parse and enrich a single sitting. Returns a dict of DataFrames,
-    or None if the date has no sitting."""
+    """Fetch, parse and enrich a single sitting. Missing dates raise NoSittingError."""
     data = fetch(date)
     print(f"  [{date}] Parsing...")
 
     sitting_df = parse_sittings(data["metadata"])
+    if sitting_df["date"].item() != date or not data["takesSectionVOList"]:
+        raise IncompleteSittingError(f"Missing or inconsistent sitting data for {date}")
     end_time = extract_adjournment_time(date, data["takesSectionVOList"])
     sitting_df["end_time"] = end_time or ""
     if end_time and sitting_df["datetime"].iloc[0]:
@@ -327,8 +366,7 @@ def main():
         update_seeds()
         return
 
-    if args.workers and args.workers > 1:
-        api.WORKERS = args.workers
+    api.WORKERS = max(1, args.workers)
 
     if not args.date and not (args.date_from and args.date_to):
         parser.error("Provide --date or both --from and --to")
@@ -344,30 +382,38 @@ def main():
         print("No sitting dates found for the given range.")
         sys.exit(0)
 
-    # Resumable by default: skip dates already present in the output. Each date
-    # is written to disk as it completes, so an interrupted multi-hour scrape can
-    # be re-run and picks up where it left off. Pass --fresh to start over.
-    tables = ["sittings", "attendance", "topics", "speeches"]
-    if args.with_events:
-        tables.append("events")
-    if args.fresh:
-        for name in tables + ([] if args.with_events else ["events"]):
-            for ext in ("csv", "json"):
-                p = os.path.join(args.output, f"{name}.{ext}")
-                if os.path.exists(p):
-                    os.remove(p)
+    expected = set()
+    if _seeds_path().exists():
+        seeds = pd.read_csv(_seeds_path(), dtype=str)
+        expected = set(seeds["Sitting_Date"])
+        old = set(seeds.loc[seeds["Version"] == "1", "Sitting_Date"])
+        last_old = max(old, default="")
+        if any(day in old or (day not in expected and day <= last_old) for day in dates):
+            parser.error("Legacy sitting requested. Use python -m sgparl.pre2012 "
+                         "for Version 1 dates, and run Version 2 dates separately.")
 
-    if (Path(args.output, "sittings.json").exists()
-            and not Path(args.output, "sittings.csv").exists()):
-        parser.error("JSON-only output already exists. Use a new --output directory.")
-    done = _already_scraped_dates(args.output, "sittings.csv")
-    event_dates = _already_scraped_dates(args.output, "events.csv")
-    if event_dates != (done if args.with_events else set()):
-        parser.error("Output uses a different event history. Use a new --output directory.")
-    if (_already_scraped_dates(args.output, "topics.csv") != done or
-            not _already_scraped_dates(args.output).issubset(done) or
-            (done and not Path(args.output, "speeches.csv").exists())):
-        parser.error("Inconsistent output tables. Check the files or use a new --output directory.")
+    # JSON-only exports keep their resumable CSVs out of the public tables.
+    # Never implicitly delete or overwrite checkpoints when changing formats.
+    tables = list(_TABLES if args.with_events else _TABLES[:-1])
+    output = Path(args.output)
+    hidden = output / ".sgparl-json"
+    folder = hidden if args.fmt == "json" else output
+    if args.fresh:
+        for directory in (output, hidden):
+            (directory / _MANIFEST).unlink(missing_ok=True)
+            for name in _TABLES:
+                for ext in ("csv", "json"):
+                    (directory / f"{name}.{ext}").unlink(missing_ok=True)
+    other = output if folder == hidden else hidden
+    if (other / _MANIFEST).exists() or any((other / f"{key}.csv").exists() for key in _TABLES):
+        parser.error("Output uses another checkpoint format. Use a new --output directory.")
+    existing_json = any((output / f"{key}.json").exists() for key in _TABLES)
+    if existing_json and not (folder / _MANIFEST).exists():
+        parser.error("Unversioned JSON output exists. Use a new --output directory.")
+    try:
+        done = _resume(folder, tables)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     todo = [d for d in dates if d not in done]
     if done:
         print(f"Resuming: {len(done)} date(s) already scraped, {len(todo)} to go.")
@@ -379,12 +425,16 @@ def main():
     for date in todo:
         try:
             dfs = _process_one_date(date, with_events=args.with_events)
-            append_csv(dfs, args.output)
+            append_csv(dfs, folder, schema="modern-v1")
             scraped += 1
             print(f"  [{date}] Done "
                   f"({len(dfs['speeches'])} speeches, {len(dfs['topics'])} topics)")
         except NoSittingError:
-            print(f"  [{date}] No sitting found, skipping")
+            if date in expected:
+                failed.append(date)
+                print(f"  [{date}] Known sitting returned no data. Will retry on next run.")
+            else:
+                print(f"  [{date}] No sitting found, skipping")
         except Exception as e:
             failed.append(date)
             print(f"  [{date}] Error: {e} -- will retry on next run")
@@ -393,22 +443,13 @@ def main():
         print("No data scraped.")
         sys.exit(1 if failed else 0)
 
-    # CSVs are the source of truth (written incrementally). If JSON was asked
-    # for, regenerate it once at the end from the complete CSVs.
-    if args.fmt in ("json", "both"):
-        print("\nWriting JSON output from CSVs...")
-        for name in tables:
-            csv_path = os.path.join(args.output, f"{name}.csv")
-            if os.path.exists(csv_path):
-                df = pd.read_csv(csv_path, keep_default_na=False)
-                with open(os.path.join(args.output, f"{name}.json"), "w") as f:
-                    json.dump(df.to_dict(orient="records"), f, indent=2)
-        if args.fmt == "json":
-            for name in tables:
-                p = os.path.join(args.output, f"{name}.csv")
-                if os.path.exists(p):
-                    os.remove(p)
-
     if failed:
         sys.exit("Incomplete dates: " + ", ".join(failed))
+    if args.fmt in ("json", "both") or existing_json:
+        print("\nWriting JSON output from CSVs...")
+        for name in tables:
+            df = pd.read_csv(folder / f"{name}.csv", keep_default_na=False)
+            records = df.to_dict(orient="records")
+            _atomic_write(output / f"{name}.json", lambda f: json.dump(records, f, indent=2))
+
     print(f"\nDone! Output in {args.output}/")

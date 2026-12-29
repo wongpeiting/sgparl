@@ -18,7 +18,7 @@ to change.
 Two things the old date-level report used to carry are not exposed by the new
 endpoints and are returned best-effort:
   * the sitting's roll-call attendance list (returned empty -> attendance.csv is
-    empty for post-2012; correct it later from speech activity if needed);
+    empty for post-2012; speech activity is a separate measure);
   * the sitting start time (unknown -> sittings.csv datetime/duration are blank).
 Missing reports or topic bodies raise IncompleteSittingError before export.
 """
@@ -169,6 +169,51 @@ def _report_sort_key(report_id):
     return (rid, 0)
 
 
+def _validate_identity(row, date, report_id=None):
+    """The API does not always repeat identifiers. Reject conflicting ones."""
+    supplied_id = row.get("reportId")
+    if report_id and supplied_id is not None:
+        if str(supplied_id).strip().rstrip("#") != report_id:
+            raise IncompleteSittingError(
+                f"Expected {report_id} for {date}, got report {supplied_id!r}"
+            )
+    supplied_date = row.get("sittingDate")
+    if supplied_date not in (None, ""):
+        value = str(supplied_date).strip()
+        try:
+            day = datetime.datetime.strptime(value, "%d-%m-%Y").date().isoformat()
+        except ValueError:
+            day = value  # Some records already have an ISO date.
+        if day != date:
+            raise IncompleteSittingError(
+                f"Expected {report_id or supplied_id} on {date}, got {supplied_date!r}"
+            )
+
+
+def _search_page(date, payload):
+    """Return canonical IDs and reported total. Unknown is distinct from zero."""
+    if not isinstance(payload, (dict, list)):
+        return {}, None
+    rows = _as_list(payload)
+    if isinstance(payload, dict):
+        if payload.get("error"):
+            return {}, None
+        rows.insert(0, payload)  # The total may be on the enclosing object.
+    found = {}
+    total = 0 if not payload else None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        count = str(row.get("maxResult", "")).strip()
+        if count.isdecimal():
+            total = max(total or 0, int(count))
+        report_id = row.get("reportId")
+        if isinstance(report_id, str) and report_id.strip().rstrip("#"):
+            _validate_identity(row, date)
+            found.setdefault(report_id.strip().rstrip("#"), row)
+    return found, total
+
+
 def _search_reports(date_str):
     """Enumerate every report for a sitting date.
 
@@ -186,24 +231,11 @@ def _search_reports(date_str):
     def collect(start):
         nonlocal max_result
         payload = _post_safe("searchResult", _search_body(date_str, start))
-        if not isinstance(payload, (list, dict)):
-            return False
-        rows = _as_list(payload)
-        # Some responses put the total on a row, others may supply it on
-        # the envelope. Never allow a smaller replica to lower our target.
-        valid = not payload
-        for row in ([payload] if isinstance(payload, dict) else []) + rows:
-            if not isinstance(row, dict):
-                continue
-            total = str(row.get("maxResult", "")).strip()
-            if total.isdecimal():
-                max_result = max(max_result, int(total))
-                valid = True
-            report_id = row.get("reportId")
-            if isinstance(report_id, str) and report_id.rstrip("#").strip():
-                seen.setdefault(report_id.rstrip("#"), row)
-                valid = True
-        return valid
+        rows, total = _search_page(date_str, payload)
+        for report_id, row in rows.items():
+            seen.setdefault(report_id, row)
+        max_result = max(max_result, total or 0)
+        return total is not None or bool(rows)
 
     # (1) Probe the reported total a few times; nodes disagree, take the max.
     valid_probes = 0
@@ -275,14 +307,27 @@ def _build_metadata(topic_meta, date_str):
     }
 
 
-def check_sitting(date):
-    """Return True if the date has a parliamentary sitting. Never raises."""
+def check_sitting(date, *, strict=False):
+    """Probe a day. Seed discovery uses strict mode to keep gaps retryable.
+
+    Preserve the original best-effort boolean for interactive callers. A seed
+    scan may advance past an empty day only after three valid empty probes.
+    """
     try:
-        rows = _as_list(_post("searchResult", _search_body(date, 0)))
-        rows = [r for r in rows if r.get("reportId")]
-        return bool(rows and int(rows[0].get("maxResult") or 0) > 0)
-    except Exception:
-        return False
+        for attempt in range(3 if strict else 1):
+            if attempt:
+                time.sleep(REQUEST_PAUSE)
+            reports, total = _search_page(
+                date, _post_safe("searchResult", _search_body(date, 0))
+            )
+            if reports and total:
+                return True
+            if reports or total != 0:
+                raise IncompleteSittingError(f"Cannot verify sitting on {date}")
+    except IncompleteSittingError:
+        if strict:
+            raise
+    return False
 
 
 def fetch(date):
@@ -329,6 +374,7 @@ def fetch(date):
                 or not BeautifulSoup(content, "html.parser").get_text(strip=True)):
             failures.append(report_id)
             continue
+        _validate_identity(topic_meta, date, report_id)
         takes.append({
             "reportId": report_id,
             "title": (topic_meta.get("title")

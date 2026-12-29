@@ -47,6 +47,9 @@ def get_mp_name(x):
     if pd.isna(x) if not isinstance(x, str) else x == "":
         return ""
 
+    # Keep the source label unchanged. Both initial parsing and CSV reparsing
+    # must accept the same hyphens used in older printed names.
+    x = re.sub("[‐‑]", "-", x)
     # Normalise whitespace and strip military [NS] flag
     x = re.sub(r'[\r\n]+', ' ', x).strip()
     x = re.sub(r'\s+', ' ', x)
@@ -65,6 +68,9 @@ def get_mp_name(x):
         else:
             return ""
 
+    # On older pages the office sometimes comes *after* the name.
+    x = re.sub(r"\s*\((?:Mr |Mdm |Madam )?(?:Deputy )?(?:Speaker|Chairman)\)\s*$",
+               "", x, flags=re.I)
     # Strip leading "The Minister for...(Mr Name)" — extract name from parens
     paren_match = re.search(
         r"\((?:" + _PREFIXES + r")\s+([^()]+)(?:\([^()]*\))?\)", x
