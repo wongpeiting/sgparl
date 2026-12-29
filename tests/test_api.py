@@ -66,6 +66,24 @@ def _fake_post(endpoint, payload):
 
 
 class TestFetch:
+    @pytest.mark.parametrize("bills", [None, [], [{}], [{"bill": "   "}], [{"bill": "Public Bill"}]])
+    def test_assents_are_structured_and_never_fabricate_debate(self, bills):
+        def post(endpoint, payload):
+            if endpoint == "searchResult":
+                return [{"reportId": "atbp-07052024#", "maxResult": "2"}, {"reportId": "bill-1#"}]
+            if payload["id"] == "atbp-07052024":
+                return {"resultHTML": None, "resultData": {"atbpList": bills}}
+            return _fake_post(endpoint, payload)
+
+        with patch("sgparl.api._post", side_effect=post):
+            if bills != [{"bill": "Public Bill"}]:
+                with pytest.raises(IncompleteSittingError, match="atbp-07052024"):
+                    fetch("2024-05-07")
+            else:
+                data = fetch("2024-05-07")
+                assert data["a2bList"] == bills
+                assert [t["reportId"] for t in data["takesSectionVOList"]] == ["bill-1"]
+
     def test_returns_old_shape_from_new_endpoints(self):
         with patch("sgparl.api._post", side_effect=_fake_post):
             result = fetch("2024-05-07")

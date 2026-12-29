@@ -15,10 +15,11 @@ def test_full_pipeline_for_known_date():
     assert len(sittings) == 1
     assert sittings["date"].iloc[0] == date
 
-    # Roll-call attendance is not exposed by the sprs3 API; the list is empty
+    # Roll-call attendance is not exposed by the search route. Its list is empty
     # but the parser must still produce a well-formed (possibly empty) frame.
     attendance = parse_attendance(date, data["attendanceList"])
     assert "member_name" in attendance.columns
+    assert any(row["bill"].strip() for row in data["a2bList"])
 
     topics = parse_topics(date, data["takesSectionVOList"])
     assert len(topics) > 0

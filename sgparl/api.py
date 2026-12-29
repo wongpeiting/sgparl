@@ -13,11 +13,8 @@ the ``{metadata, attendanceList, takesSectionVOList}`` structure that the rest o
 the pipeline (``parse.py``) already knows how to consume, so no other module had
 to change.
 
-Two things the old date-level report used to carry are not exposed by the new
-endpoints and are returned best-effort:
-  * the sitting's roll-call attendance list (returned empty -> attendance.csv is
-    empty for post-2012; speech activity is a separate measure);
-  * the sitting start time (unknown -> sittings.csv datetime/duration are blank).
+Use fetch_full_report(date) for the roll and start time. The default
+search-and-topic route supplies report IDs but lacks these two fields.
 Missing reports or topic bodies raise IncompleteSittingError before export.
 """
 import datetime
@@ -121,9 +118,7 @@ def _post(endpoint, payload):
                     body = resp.json()
                 except ValueError:
                     body = None
-                if (isinstance(body, dict) and body.get("description") == "No Results Found"
-                        and body.get("errorCode") == 0 and not body.get("reportId")
-                        and not _as_list(body) and not body.get("maxResult")):
+                if body == {"errorCode": 0, "description": "No Results Found"}:
                     return []
             # The API uses 500 both for real errors and transient hiccups.
             if resp.status_code == 500 and attempt < MAX_RETRIES - 1:
@@ -280,9 +275,15 @@ def _fetch_topic(report_id):
     """Fetch one report's content + metadata. Returns the resultHTML dict,
     or None if the API could not be reached after retries."""
     data = _post_safe("getHansardTopic", {"id": report_id.rstrip("#")})
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("error"):
         return None
     topic = data.get("resultHTML")
+    # Modern assents are a bill list, with no debate HTML. Preserve the
+    # structured response separately and still require a dated report ID.
+    if report_id.startswith("atbp-") and topic is None:
+        detail = data.get("resultData")
+        if isinstance(detail, dict):
+            return {"atbpList": detail.get("atbpList")}
     return topic if isinstance(topic, dict) else None
 
 
@@ -395,12 +396,18 @@ def fetch(date):
             time.sleep(REQUEST_PAUSE)
 
     takes = []
+    assents = []
     metadata = None
     failures = []
     for report_id, topic_meta in zip(report_ids, topic_metas):
-        # Search results can contain abbreviated snippets. Only the full-topic
-        # endpoint is evidence of a body. Quarantine even metadata-only records
-        # until a legitimate bodyless report type can be identified reliably.
+        if report_id == "atbp-" + _to_ddmmyyyy(date).replace("-", "") and topic_meta:
+            bills = topic_meta.get("atbpList")
+            if (isinstance(bills, list) and bills
+                    and all(isinstance(row, dict) and isinstance(row.get("bill"), str)
+                            and row["bill"].strip() for row in bills)):
+                assents.extend(bills)
+                continue
+        # Search snippets are never substitutes for debate HTML.
         content = topic_meta.get("content") if topic_meta else None
         if (not isinstance(content, str) or not content.strip()
                 or not BeautifulSoup(content, "html.parser").get_text(strip=True)):
@@ -426,8 +433,11 @@ def fetch(date):
         # No report yielded usable metadata; fall back to the date alone.
         metadata = _build_metadata({}, date)
 
-    return {
+    result = {
         "metadata": metadata,
-        "attendanceList": [],  # roll-call attendance not exposed by sprs3 API
+        "attendanceList": [],  # unavailable on the search-and-topic route
         "takesSectionVOList": takes,
     }
+    if assents:
+        result["a2bList"] = assents
+    return result
