@@ -7,11 +7,12 @@ import pandas as pd
 from bs4 import BeautifulSoup, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
 from sgparl.enrich import resolve_role_titles
+from sgparl.cos import is_budget_title
 from sgparl.documents import document_events
 from sgparl.parse import _grouped
 from sgparl.supplied import _listed, supplied_events
 from sgparl.transcript import (
-    Event, _CHAIR, _CHAMBER, _GROUP, _LANGUAGE, _NOTE, _PROCEDURE, _QUESTION,
+    Event, _CHAIR, _CHAMBER, _CUT_MOTION, _GROUP, _LANGUAGE, _MOVE_ONLY, _NOTE, _PROCEDURE, _QUESTION,
     _TIME, _space, _split_chamber,
 )
 from sgparl.utils import (
@@ -21,7 +22,7 @@ from sgparl.utils import (
 
 
 _PERSON = re.compile(
-    rf"(?:{_PREFIXES}|Sir|Dato'|Datuk)\.?\s+(?:\(NS\)\s+)?[\w.'’/ \[\]‐‑-]+(?:\s*\([^:]*\))?",
+    rf"(?:{_PREFIXES}|Sir|Dato'|Datuk|Asst\.?\s*Prof)\.?\s+(?:\(NS\)\s+)?[\w.'’/ \[\]‐‑-]+(?:\s*\([^:]*\))?",
     re.I,
 )
 _OFFICE = re.compile(
@@ -34,6 +35,13 @@ _LANGUAGE_SUFFIX = re.compile(r"\s*(\(In (?:Mandarin|Malay|Tamil|English|Chinese
 _QUOTE = re.compile(r"\bquote (?:the )?Hansard\b.*[:–-]$", re.I)
 _QUOTED_REPLY = re.compile(r"\b(?:said|told me|replied|asked me)\s*:$", re.I)
 _OFFICE_FOR = re.compile(r"\(for the [^()]+\)", re.I)
+# An unstyled line can start with another member's name and lead into a
+# list or quotation. Match reported actions only on unconfirmed labels.
+_REPORTED_ACTION = re.compile(
+    r"\b(?:also|further|brought up|pointed out|raised|sought|expressed|argued|requested|talked|referred|"
+    r"urged|observed|commented|concerned|articulated|wanted|proposes|wondered|questioned|shared|feels|sums up|"
+    r"summed up|following|stated|stressed|went on|asked about|talks about|states that|questions about|"
+    r"can|could|must|have|whether|regarding|reminded|who|which|what|where|when)\b", re.I)
 _ADJOURNMENT = re.compile(
     r'["“]?That (?:Parliament|this House|the Assembly) do now adjourn\.?["”]?\s*[-–—]\s*\[([^\[\]]+)\]\.?', re.I,
 )
@@ -53,6 +61,7 @@ _BLOCK = {"body", "div", "p", "li", "br", "blockquote", "h1", "h2", "h3", "h4", 
 def _speaker(label):
     return len(label) <= 240 and (
         _PERSON.fullmatch(label) or _OFFICE.fullmatch(label) or _GROUP.fullmatch(label)
+        or _CHAIR.fullmatch(label)
     )
 
 
@@ -212,9 +221,12 @@ def _label(raw, printed, pending):
         suffix = candidate[len(printed):].strip()
         if re.fullmatch(r"\([^()]+\)", suffix) and not _OFFICE_FOR.fullmatch(suffix):
             candidate = printed
-    if not _speaker(candidate) or re.search(
+    # A minister can introduce a quotation or a numbered answer with a colon.
+    # A preceding name in that sentence is not itself a speaker label.
+    if (not _speaker(candidate) or re.match(r"^The (?:first|second) question\b", candidate, re.I)
+            or re.search(
             r"\b(?:said|asked|says|will|has|had|noted|replied|is|was|told|spoke|mentioned|"
-            r"would|rose|should|gave|proposed|made|being|not)\b", candidate, re.I):
+            r"would|rose|should|gave|proposed|made|being|not|suggested|called for)\b", candidate, re.I)):
         return "", raw
     if not colon and _GROUP.fullmatch(candidate):
         return "", raw
@@ -268,7 +280,7 @@ def _corroborated_label(raw, names, offices):
     return "", raw
 
 
-def _events(pages, *, lines=None, roster=None):
+def _events(pages, *, lines=None, roster=None, cos=False):
     listed, (names, offices) = roster or _participants(pages)
     speaker = pending = heading = language = ""
     fragment = ""
@@ -334,6 +346,13 @@ def _events(pages, *, lines=None, roster=None):
         # Within it, plain "Mr X:" lines belong to the reader.
         quoted = quoting or (quoted_reply and re.match(r'^[^:]+:\s*["“]', raw))
         label, body = ("", raw) if quoted and not printed else _label(raw, printed, pending)
+        if label and not printed and not pending and _REPORTED_ACTION.search(label):
+            label, body = "", raw
+        # In a COS reply, “Dr X asked the Government to ...” is reported
+        # speech. Retain formal questions elsewhere and explicit labels here.
+        if (cos and speaker and label and not printed and not pending
+                and ":" not in raw and _QUESTION.match(body) and not raw[0].isdigit()):
+            label, body = "", raw
         attribution = "printed" if printed else "plain"
         if not label and not quoted and not printed and not notices:
             label, body = _corroborated_label(raw, names, offices)
@@ -377,6 +396,10 @@ def _events(pages, *, lines=None, roster=None):
             yield Event(0, raw, "unattributed", raw, heading=heading)
             continue
         pending = ""
+        if cos and (_CUT_MOTION.fullmatch(body) or _MOVE_ONLY.fullmatch(body)):
+            yield Event(0, raw, "motion", body, speaker, attribution, heading)
+            start = True
+            continue
         if not body:
             yield Event(0, raw, "label", raw, speaker, attribution, heading)
             continue
@@ -474,7 +497,7 @@ def _debates(html):
     for title, section, pages in _reports(html):
         roster = _participants(pages)
         for name, code, lines in _parts(title, section, pages):
-            events = list(_events(pages, lines=lines, roster=roster))
+            events = list(_events(pages, lines=lines, roster=roster, cos=is_budget_title(name)))
             events = supplied_events(pages, code, events)
             credit = "ADDENDA, " + name if code == "ADDENDA" else name
             yield name, code, document_events(credit, events)

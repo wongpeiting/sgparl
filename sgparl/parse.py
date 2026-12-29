@@ -14,6 +14,7 @@ from sgparl.utils import (
 )
 from sgparl.transcript import iter_events
 from sgparl.documents import document_events
+from sgparl.cos import is_budget_title
 
 
 # --- Sittings ---
@@ -148,8 +149,7 @@ def parse_debate(date, topics_list):
         title = topic.get("title") or ""
         budget = (report_id.startswith("budget-")
                   or topic.get("sectionType") in {"BP", "BU"}
-                  or "committee of supply" in title.lower()
-                  or re.match(r"^Head [A-Z]\s*[-–—(]", title, re.I) is not None)
+                  or is_budget_title(title))
         events = document_events(title, list(iter_events(soup, budget=budget)))
         ids = {}
         for group, speaker, text in _grouped(events):

@@ -10,6 +10,7 @@ import re
 from bs4 import Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
 from sgparl.utils import _PREFIXES
+from sgparl.cos import DASH
 
 
 _BLOCK = {"p", "div", "li", "blockquote", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -47,7 +48,8 @@ _NUMBERED_QUESTION = re.compile(r"^\d{1,4}[.)]?\s*to ask\b", re.I)
 _IN_TEXT = re.compile(
     r"\b(?:said|says|told|asked|noted|replied|has|had|will|is|was|made|raised|gave|"
     r"stated|mentioned|proposed|explained|wrote|pointed|added|announced|suggested|"
-    r"shared|should|would)\b", re.I)
+    r"shared|should|would|quoted|articulated|replies|concludes|spoke|studied|"
+    r"went on to say|put it well|boils down to|calls it|lessons from|laid down)\b", re.I)
 _LANGUAGE = re.compile(r"^\(In (Mandarin|Malay|Tamil|English|Chinese)\)\s*:?\s*", re.I)
 _BOTH_CUTS = re.compile(
     rf"^((?:{_PREFIXES}) [^,]+), you have two cuts\. Can you take both together\?$", re.I)
@@ -189,12 +191,16 @@ def _label(runs, raw):
                 return name, tail.removeprefix(":").strip(), "printed"
     # Do not interpret "Mr Speaker, ...", a quoted name, a ratio, or a
     # reference to a minister in ordinary prose as a fresh speaker.
-    plain = re.match(r"^([^:]{2,165}?)(?:\s*:\s*|\s+(?=(?:asked|to ask)\s+the\b))(.+)$",
+    # In an ongoing reply, "Ms X asked the Ministry ..." reports a request.
+    # An unstyled parliamentary question instead addresses an office holder.
+    plain = re.match(r"^([^:]{2,165}?)(?:\s*:\s*|\s+(?=(?:asked|to ask)\s+the\s+"
+                     r"(?:(?:Prime|Deputy|Acting|Senior|Second)\s+)*(?:Minister|Speaker)\b))(.+)$",
                      short, re.I)
     if plain:
         name, tail = plain.groups()
         name = name.strip()
         if (_is_label(name) and "," not in name and not _IN_TEXT.search(name)
+                and not re.search(r"\b(?:also|further|have)$", name, re.I)
                 and not re.search(r"\d$", name)):
             return name, tail.strip(), "plain"
     return "", raw, ""
@@ -297,7 +303,7 @@ def iter_events(soup, *, budget=False):
             start = True
             continue
         prose = tag == "h6" and (len(raw) > 160 or re.fullmatch(r'["“].+[.!?]["”]', raw))
-        continued_head = budget and re.fullmatch(r"Head [A-Z] \(cont\.?\)\s*[-–—−]", raw, re.I)
+        continued_head = budget and re.fullmatch(rf"Head [A-Z] \(cont\.?\)\s*{DASH}", raw, re.I)
         if not label and not prose and (continued_head or (tag.startswith("h") and tag[1:].isdigit()) or
                           (tag == "hcHeading" and len(raw) <= 150) or
                           (emphasis and len(raw) <= 220 and

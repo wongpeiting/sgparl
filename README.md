@@ -159,6 +159,33 @@ against the original report before publication. Word totals measure printed
 text, including translations and written answers where present. They cannot
 establish speaking time.
 
+### Checking a COS research export
+
+Use an export with `--with-events`. An offline audit checks the single-head
+inventory, event order, source fingerprints and the text and original speaker
+of every linked speech. It stops on missing links and unfamiliar title
+punctuation. A grouped vote on several heads is outside this count.
+
+```bash
+python scripts/audit_cos.py data/modern --start 2016 --stop 2026 --expect 250 --csv sections.csv
+```
+
+The 2016–2026 reference export has 250 sections across 185 head-year
+combinations. Use a different expected count for a partial period or a
+revised source. The checker recognises figure dashes, minus signs and
+repeated spaces without changing the original title. Live probes with
+`--cos` include historical regression dates as well as 2025 and 2026.
+An internally consistent link can still carry an incorrect speaker.
+
+For member comparisons, check the printed person against the sitting's
+attendance list and dated appointment evidence. An office holder can
+present a cut under a personal label. The `is_appointment` field describes
+the turn and cannot establish that the person was a backbencher.
+For cross-format comparisons, count consistently tokenised speech text
+with the same treatment of language directions, chair remarks and
+procedural motions. Both readers can preserve the same text and speakers
+while splitting the material into different numbers of speech rows.
+
 Run `python -m pytest -m "not integration"` offline, including the saved
 7 May 2024 sitting. Run `python -m pytest -m integration` separately to check
 the live search and topic endpoints. Run `PYTHONPATH=. python scripts/check_live.py` for live parsing checks across formats. Add `--since 2024-04-01` to check additional seeded modern dates. The log reports counts and a SHA-256 digest of the per-topic HTML hashes in source order joined by newlines. Use `--cos` for the 2025 and 2026 COS dates. It adds per-head fingerprints of the source HTML, visible text without whitespace and the sequence of parsed blocks, headings and speaker labels. The log excludes raw text. Syllable estimates use a fallback tokenizer with a warning when
