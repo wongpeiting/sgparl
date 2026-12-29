@@ -3,10 +3,32 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import sys
 import time
 
 from sgparl import api, cli, pre2012
+
+
+def cos_checks(day, events, topics):
+    """Match by day, head and occurrence, even if earlier reports move."""
+    seen = {}
+    for topic in topics.itertuples():
+        match = re.search(r"Committee of Supply\s*[-–—]\s*Head ([A-Z])\b", topic.title, re.I)
+        if not match:
+            continue
+        head = match[1].upper()
+        seen[head] = seen.get(head, 0) + 1
+        rows = events[events.topic_id == topic.topic_id]
+        visible = "".join("".join(rows.source_text).replace("\ufeff", "").split())
+        fields = ["kind", "attribution", "member_name_original", "heading", "text"]
+        parsed = json.dumps(rows[fields].values.tolist(), ensure_ascii=False)
+        print("COS", json.dumps({
+            "key": f"{day}-{head}-{seen[head]}",
+            "source": rows.source_sha256.iloc[0],
+            "visible": hashlib.sha256(visible.encode()).hexdigest(),
+            "parsed": hashlib.sha256(parsed.encode()).hexdigest(),
+        }), flush=True)
 
 
 def check(day):
@@ -22,6 +44,7 @@ def check(day):
             or not set(events.topic_id) <= set(frames["topics"].topic_id)):
         raise ValueError("Broken speech or topic link")
     hashes = events.groupby("topic_id", sort=False).source_sha256.first()
+    cos_checks(day, events, frames["topics"])
     digest = hashlib.sha256("\n".join(hashes).encode()).hexdigest()
     print("LIVE", json.dumps(dict(date=day, digest=digest, words=int(speeches.num_words.sum()),
                                   **{key: len(df) for key, df in frames.items()})), flush=True)
@@ -30,8 +53,14 @@ def check(day):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--since", help="Also check seeded Version 2 dates from YYYY-MM-DD onwards")
+    parser.add_argument("--cos", action="store_true", help="Include 2025 and 2026 ministry debate days")
     args = parser.parse_args()
     days = {"1956-02-08", "2011-03-02", "2012-03-05", "2024-05-07", "2026-03-04"}
+    if args.cos:
+        days.update({"2025-02-28", "2025-03-03", "2025-03-04", "2025-03-05",
+                     "2025-03-06", "2025-03-07", "2025-03-10", "2026-02-26",
+                     "2026-02-27", "2026-03-02", "2026-03-03", "2026-03-04",
+                     "2026-03-05", "2026-03-06"})
     if args.since:
         with cli._seeds_path().open() as stream:
             days.update(row["Sitting_Date"] for row in csv.DictReader(stream)

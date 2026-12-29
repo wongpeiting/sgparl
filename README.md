@@ -16,8 +16,8 @@ Run the scraper on a sitting date and you get four CSV files:
 |------|-------------|
 | `speeches.csv` | Attributed speech segments, including questions and chair interventions, with names, text, metrics and role flags |
 | `topics.csv` | What was discussed — oral answers (OA), bills (BI), motions (MO), etc. |
-| `attendance.csv` | Printed roll-call records where available. Speaking never changes the roll. The modern API supplies no roll. |
-| `sittings.csv` | Sitting metadata — parliament number, session, volume, sitting number. *(Modern `datetime`/`duration_hours` are blank: the current API doesn't expose the sitting start time.)* |
+| `attendance.csv` | Printed roll where available. Use the full sitting route for modern attendance. Speaking never changes the roll. |
+| `sittings.csv` | Parliament, session, volume and sitting number. Modern full reports may include start times. Duration requires both a start and a recognised adjournment. |
 
 The scraper reads text in document order, standardises MP names and joins consecutive paragraphs within a speaker's turn. It separates recognised stage directions, headings, votes and standalone cut motions. A new heading or formal question can split a turn into several segments.
 
@@ -100,6 +100,20 @@ python -m sgparl.pre2012 --from 2011-03-01 --to 2011-03-11 --with-events --outpu
 
 With no arguments the legacy command attempts every Version 1 date in the seeds. The default destination is `data/all/pre2012_v2/`. It requests `htmlFullContent` from `getHansardReport`. A missing, undated or mismatched response fails the date. Endpoint availability can change. Check the exit code and the dates actually exported before calculating totals.
 
+### Full sittings and offline rebuilds
+
+The JSON POST to `/search/getHansardReport/` uses `{"sittingDate":"DD-MM-YYYY"}`. Version 1 reads the returned HTML. For Version 2, choose `--full-report` to keep the section order, attendance and any start time supplied by Parliament. The default search route retains report IDs. The two routes can differ in coverage and order. Keep their outputs separate.
+
+Each offline input directory holds the original **response JSON** in files named `YYYY-MM-DD.json`. Save both the inputs and the code revision. Use a new output directory and check the exit code. Missing or mismatched inputs fail the date without a network fallback.
+
+```bash
+python -m sgparl.pre2012 --input-dir resource-archive-json --with-events --output data/rebuilt/legacy
+python -m sgparl --input-dir resource-json --from 2012-09-10 --to 2024-03-07 --with-events --output data/rebuilt/modern
+python -m sgparl --full-report --date 2024-05-07 --with-events --output data/rebuilt/modern
+```
+
+The full sitting route writes the debate sections. Separate assent lists, leave applications and attachments are outside the speech tables. A separate nonempty written-answer list on a modern full report stops the import for review. Historical readers accept compressed dates, centred titles, ministry head lines, title comments and later heading tags. Page breaks can fall within the same speech. Historical titles are reconstructed and sometimes incomplete, particularly where a debate resumes after an interruption.
+
 ### Resuming and upgrading
 
 Both commands maintain a hidden `.sgparl.json` manifest of dates, ordered CSV headers and file sizes. On a normal interruption, rerun the same command. The importer checks the saved tables before resuming. A damaged or incompatible export stops the run. Keep it for inspection and use a new output folder. Same-size edits can escape detection. Avoid simultaneous writers or manual edits to managed tables.
@@ -115,16 +129,18 @@ the name resolver on an old speech CSV cannot recover missing text. Ordinal
 
 Both commands accept `--with-events`. Version 1 produces CSV, Version 2 can also produce JSON. In Python, use `speeches, events = sgparl.parse.parse_debate(date, topics_list)` or `topics, speeches, events = sgparl.pre2012.parse_topics_and_speeches(html, date, with_events=True)`. The modern parser returns data frames and the historical parser returns lists of records. The historical Python helper includes role flags. For modern Python calls, pass the speech frame to `sgparl.enrich.resolve_role_titles` to attach them. Both commands also look up members by term.
 
-Version 1 fingerprints the entire sitting and leaves `report_id` blank. Its hidden speaker comments appear as label events with empty visible `source_text`. Version 2 fingerprints each report separately.
+Version 1 fingerprints the entire sitting and leaves `report_id` blank. Its hidden speaker comments appear as label events with empty visible `source_text`. Version 2 fingerprints each section separately. Full sitting sections can lack a report ID.
 
 | Evidence | How to read it |
 | --- | --- |
 | `report_id`, `source_sha256` | Parliament's report identifier when available and a fingerprint of the exact HTML string in UTF-8. Retain the input HTML separately if you need a snapshot. |
-| `topic_id`, `event_order` | Join to topics and read in order **within** each report. Report IDs are sorted by type and number, so the order across reports may differ from the floor sequence. |
+| `topic_id`, `event_order` | Join to topics and read in order **within** each report. Search sorts IDs by type and number. Full reports use source order. |
 | `source_text`, `text`, `language` | Compare normalised visible text, including the original label, with the extracted words and any recognised language marker. |
 | `heading`, `kind` | Local heading and block type. A reply can clear the heading. Inspect headings, procedure, motions, tables, stage directions and unattributed passages separately. |
 | `member_name_original`, `attribution` | Inspect the label before name cleaning. Historical comment labels use `comment`. A question linked through a procedural introduction can use `introduced`. A bold label is `printed`, an inferred text label is `plain`, and following blocks are `continued`. Review `after_heading` when a COS subject heading interrupts a turn without a new label. |
 | `speech_id` | Join to speeches. Concatenate linked `text` values in event order with a single space to recover each speech. Blank IDs stay outside speech metrics. |
+
+Historical `supplied_answer` events can cite a printed preface, office or matching header. These are written contributions. `signature` and `document` events can credit a signatory while keeping the signed material out of speech totals. A named `motion` event can also have a blank speech ID. A joint-motion footnote identifies other movers without giving them the floor. Unlinked `unattributed` events need review. A printed roll can also contain damaged names or missing entries.
 
 For Committee of Supply work, check whether a member speaks under several
 subjects, shares a turn or returns for clarification. Count filed cuts from the
@@ -136,7 +152,7 @@ establish speaking time.
 
 Run `python -m pytest -m "not integration"` offline, including the saved
 7 May 2024 sitting. Run `python -m pytest -m integration` separately to check
-the live API. Syllable estimates use a fallback tokenizer with a warning when
+the live search and topic endpoints. Run `PYTHONPATH=. python scripts/check_live.py` for live parsing checks across formats. Add `--since 2024-04-01` to check additional seeded modern dates. The log reports counts and a SHA-256 digest of the per-topic HTML hashes in source order joined by newlines. Use `--cos` for the 2025 and 2026 COS dates. It adds per-head fingerprints of the source HTML, visible text without whitespace and the sequence of parsed blocks, headings and speaker labels. The log excludes raw text. Syllable estimates use a fallback tokenizer with a warning when
 NLTK or its Punkt data is unavailable. Use the same tokenizer across runs.
 
 For eight historical Budget checks using the [OpenHansard examples](https://github.com/openhansard/hansard-scraper/tree/36b738e30f1e0180c36fad28d899443f00a2f602/tests/fixtures), use the fixture directory from revision `36b738e30f1e0180c36fad28d899443f00a2f602`. No connection to Parliament is needed.
@@ -175,13 +191,13 @@ Without `--all`, the command refreshes one file in place unless `--output` is su
 
 `fetch(date)` stitches these back into the old `{metadata, attendanceList,
 takesSectionVOList}` shape, so the rest of the pipeline is unchanged. Two fields
-the old date-level report carried are **not** exposed by the new API: the
+available on the full report are absent on the search route. These are the
 roll-call attendance list (so `attendance.csv` is empty on this route) and the
 sitting start time (so `sittings.csv` `datetime`/`duration_hours` are blank).
 If the search total cannot be established, too few distinct reports arrive or a
 full report is missing or empty, the CLI reports the failed date and exits with
 a nonzero status after processing other dates. Re-run to retry. A search snippet
-never substitutes for a full report. A legitimate attachment-only report may
+never substitutes for a full report. A dated `atbp` response with a validated bill list is returned as `a2bList` separately from debate sections. Other attachment-only reports may
 require review. Omissions shared by all search replicas can still go undetected.
 
 ### Interpretation and limits
@@ -189,7 +205,7 @@ require review. Omissions shared by all search replicas can still go undetected.
 - `is_appointment` can reflect an explicit title, an inferred repeated reply, or a previously supplied flag. Review `appointment_source`. The inference requires a prior ministerial, parliamentary secretary or Leader of the House label for the same cleaned name in the same date and topic, in source order. A later bare name is marked `inferred`. Check namesakes and changes of capacity. A blank source means the rules found no evidence.
 - The rotating chair need not be the Speaker of Parliament. The parser flags recognised chair labels and leaves an unnamed chair unresolved. Inspect short interventions before filtering them.
 - The legacy reader uses speaker comments, printed labels, plain names and page headers. Metadata-free continuations can carry a speaker across a page. Ambiguous quotations, notes, historical spelling and incomplete headers need human review. A new HTML wrapper alone does not establish a new topic.
-- The modern API lacks roll calls and sitting start times. A recovered end time alone cannot establish duration. For attendance work, verify against Parliament's Votes and Proceedings.
+- The search and topic route lacks roll calls and sitting start times. A recovered end time alone cannot establish duration. For attendance work, verify against Parliament's Votes and Proceedings.
 - The seed list, speech attribution and word totals have separate failure modes. Successful extraction does not establish coverage of every sitting.
 
 ### Keeping sitting dates up to date
@@ -215,6 +231,7 @@ An unverifiable search stops the update so that a later scan can retry the date.
 | `sgparl/enrich.py` | Post-processing: resolves role titles to names by date, flags appointment-capacity speeches |
 | `sgparl/cli.py` | Modern CLI, member lookup and shared checkpoint validation |
 | `sgparl/reparse.py` | Re-applies name parsing + enrichment to existing CSVs without rescraping |
+| `sgparl/supplied.py`, `sgparl/documents.py` | Written questions, supplied answers and documentary credits |
 | `sgparl/pre2012.py` | Version 1 client, metadata and roll calls |
 | `sgparl/legacy.py` | Version 1 topic, page, turn and event parsing |
 | `seeds/dates.csv` | Known sitting dates (1955-2026) |
