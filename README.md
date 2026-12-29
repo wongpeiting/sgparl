@@ -163,6 +163,14 @@ python scripts/check_archive.py ../hansard-scraper/tests/fixtures
 
 These tests cover page continuations, footnotes, unbolded speaker labels, misleading headings and the 2012 transition. They also check event text against each visible body and reconstruct each speech from its linked events. Passing these examples does not measure corpus-wide accuracy.
 
+To rerun the broader comparison on the same pinned directory, use the command below. The script checks the source files against a fingerprint of their Git blob IDs.
+
+```bash
+python scripts/check_sequences.py /path/to/hansard-scraper/tests/fixtures --csv speaker_checks.csv
+```
+
+The comparison removes case, punctuation and spacing differences and collapses consecutive repeats of the same speaker label. It reports **209 matching nonempty sequences, 24 matching empty sequences and six differences** in 239 examples. Four differences involve signed documents and two involve motions. The signers and movers have event credits. In one motion example an unlabelled quotation follows a change of head and chair, so the parser leaves it unassigned. Matching the speaker order does not establish that every paragraph went to the right speaker.
+
 ### Re-parsing names and combining exports
 
 ```bash
