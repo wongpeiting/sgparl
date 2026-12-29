@@ -1,0 +1,33 @@
+name: Refresh dated Hansard snapshots
+on:
+  push:
+    branches: [fix/hansard-turns-and-evidence]
+    paths: [.github/workflows/refresh-dated-snapshots.yml]
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements.txt
+      - run: PYTHONPATH=. python scripts/capture_dated_reports.py
+      - name: Seal the download for the local recipient
+        if: ${{ !cancelled() && hashFiles('reports.zip') != '' }}
+        run: |
+          openssl cms -encrypt -binary -aes256 -in reports.zip -outform DER -out hansard.cms scripts/recipient.crt
+          sha256sum hansard.cms
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('hansard.cms') != '' }}
+        with:
+          name: dated-reports
+          path: hansard.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
