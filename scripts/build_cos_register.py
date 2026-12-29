@@ -25,6 +25,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sgparl.cos import single_head
+from sgparl import filings
 
 
 TRANSCRIPTS = ("annual_transcript", "control_transcript", "supplementary_transcript")
@@ -72,10 +73,13 @@ def digest(path):
 def check_review(review):
     manifest = (review / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     hashes = {name: checksum for checksum, name in (s.split("  ", 1) for s in manifest)}
-    for name in TABLES + TRANSCRIPTS:
+    extras = filings.EVIDENCE + filings.DERIVED
+    extended = any(n + ".csv" in hashes or (review / (n + ".csv")).exists() for n in extras)
+    for name in TABLES + TRANSCRIPTS + (extras if extended else ()):
         path = review / (name + ".csv")
         require(path.name in hashes and hashes[path.name] == digest(path),
                 f"checksum mismatch in {path.name}")
+    return extended
 
 
 def index_by(data, col):
@@ -247,14 +251,23 @@ def build(modern, review, out):
     csv.field_size_limit(50_000_000)
     if out.exists():
         raise FileExistsError(f"Choose a new output directory: {out}")
-    check_review(review)
+    extended = check_review(review)
     tables = {name: list(rows(review / (name + ".csv"))) for name in TABLES}
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         stage = Path(tmp) / "register"
         stage.mkdir()
-        rekey(tables, replay(modern, review, stage, tables))
+        mapping = replay(modern, review, stage, tables)
+        rekey(tables, mapping)
         totals = reconcile(tables)
+        if extended:
+            for name in filings.EVIDENCE:
+                tables[name] = list(rows(review / (name + ".csv")))
+                for row in tables[name]:
+                    filings.remap(row, mapping)
+            tables.update(filings.reconcile(tables))
+            totals.update(checked_entries=len(tables["filing_links"]),
+                          supplementary_entries=len(tables["supplementary_filings"]))
         for name, data in tables.items():
             write(stage / (name + ".csv"), data)
         manifest = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(stage.glob("*.csv")))

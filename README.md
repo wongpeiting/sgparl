@@ -205,7 +205,28 @@ cmp seeds/cos_phases.csv data/phases-v2.csv
 
 The register builder checks its input checksums, validates event anchors
 against the new export, updates speech links and recomputes counts.
-It requires a new directory and writes 21 CSVs and a checksum manifest.
+It requires a new directory and writes 21 core CSVs and a checksum manifest.
+For the v3 filing audit, pass the extracted `COS_cut_register_v3` directory
+to `--review` in place of the v2 review above. The same modern output works.
+The builder then validates and reproduces six more tables. The four source
+tables supply the paper links, 2025 reissue, 2023 opening-day observations
+and nine supplementary notices. The other two are regenerated from them.
+Keep the original v2 archive intact for its 76 offline source reports.
+
+- `filing_links.csv` maps **printed names** in the available 2020, 2023
+  and 2025 supplements to the transcript. Filter on `link_status`.
+  Ambiguous candidates remain separate, including the two repeated
+  Louis Ng headings in 2025. An unmatched printed entry and an unexplained
+  difference in the announced total measure different things.
+- `passage_index.csv` has one row per presentation segment in these three
+  years. Join it to `cut_passages.csv` by speech ID for word counts. Exclude
+  the procedural aside and check shared segments before attributing words
+  to individual subjects. Joining on notices alone can count words twice.
+- `filing_checks.csv` preserves the differences of 1, 57 and 1 from the
+  announced totals. Never promote the 56 Hansard headings and one Chair
+  call on 24 February 2023 to printed filings. The later paper starts at
+  Defence (o). Keep Supplementary Estimates separate from annual filings.
+
 These checks concern the fixed 2016–2026 panel. Adding a year requires
 reviewing that year and revisiting the inventory and expected totals.
 Coverage of paper filings remains incomplete in 2020, 2023 and 2025.
