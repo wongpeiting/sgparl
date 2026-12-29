@@ -14,7 +14,9 @@ from sgparl.utils import (
 )
 from sgparl.transcript import iter_events
 from sgparl.documents import document_events
-from sgparl.cos import is_budget_title
+from sgparl.cos import is_budget_title, single_head
+from sgparl.cos_phases import apply_phases
+from sgparl.corrections import apply_reviews
 
 
 # --- Sittings ---
@@ -139,7 +141,7 @@ def _process_content(soup):
 
 def parse_debate(date, topics_list):
     """Return (speeches, events). Only labelled speech flows into word metrics."""
-    rows, trace = [], []
+    rows, trace, sections = [], [], {}
     for order, topic in enumerate(topics_list, 1):
         content = topic.get("content") or ""
         topic_id = _topic_cid(date, order)
@@ -147,6 +149,9 @@ def parse_debate(date, topics_list):
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
         soup = BeautifulSoup(content, "html.parser")
         title = topic.get("title") or ""
+        head = single_head(title)
+        if head:
+            sections[topic_id] = (date, head, sha)
         budget = (report_id.startswith("budget-")
                   or topic.get("sectionType") in {"BP", "BU"}
                   or is_budget_title(title))
@@ -163,10 +168,18 @@ def parse_debate(date, topics_list):
             trace.append((date, topic_id, report_id, sha, e.number, e.kind, e.heading,
                           e.speaker, e.attribution, e.language, e.text, ids.get(e.group, ""),
                           e.source_text))
-    return (pd.DataFrame(rows, columns=_SPEECH_COLUMNS),
-            pd.DataFrame(trace, columns=_EVENT_COLUMNS))
+    speeches = pd.DataFrame(rows, columns=_SPEECH_COLUMNS)
+    events = pd.DataFrame(trace, columns=_EVENT_COLUMNS)
+    apply_reviews(speeches)
+    # Keep source_text and member_name_original verbatim. Each linked
+    # event shares the analytical identity of its parent speech.
+    lookup = speeches.set_index("speech_id")
+    for field in ("member_name", "correction_id"):
+        events[field] = events["speech_id"].map(lookup[field]).fillna("")
+    apply_phases(sections, speeches, events)
+    return speeches, events
 
 
 def parse_speeches(date, topics_list):
     """Return the existing speech table. For source evidence use parse_debate."""
-    return parse_debate(date, topics_list)[0]
+    return parse_debate(date, topics_list)[0][_SPEECH_COLUMNS]

@@ -77,6 +77,14 @@ python -m sgparl.pre2012 --date 2012-03-05 --with-events --output data/old-cos
 
 With no arguments this command attempts all Version 1 dates and writes to `data/all/pre2012_v2/`. If the legacy endpoint fails, check for missing dates before analysis. The output includes recognised report headers, speech rows, roll calls where available, and sitting metadata. With `--with-events`, inspect `events.csv` for heading changes, unattributed text and procedures.
 
+### Rebuilding the COS register
+
+Use a new directory and follow the [offline COS run](README.md#reproducing-the-20162026-cos-review).
+The modern export records `correction_id` and `cos_phase`. Inspect `cos_phase=cut`
+for presentation passages and `member_year.csv` in the register for the member list.
+Use `--require-reviewed` on the section audit to catch a changed report.
+A CSV name refresh cannot fill in missing phase decisions from a v1 export.
+
 ### Re-parsing names and roles
 
 ```bash

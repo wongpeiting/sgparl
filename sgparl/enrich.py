@@ -9,6 +9,7 @@ import re
 import pandas as pd
 
 from sgparl.transcript import _CHAIR, _GROUP
+from sgparl.corrections import apply_reviewed_roles
 
 
 # --- Role-to-name mappings by date ---
@@ -204,6 +205,7 @@ def resolve_role_titles(df):
         df.loc[inferred, 'is_appointment'] = True
         df.loc[inferred, 'appointment_source'] = 'inferred'
 
+    apply_reviewed_roles(df)
     return df
 
 

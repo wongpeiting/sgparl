@@ -152,7 +152,8 @@ def test_no_speaker_retained_for_audit():
     assert s.empty
     assert len(e) == 2
     assert not e.speech_id.any()
-    assert list(s) == list(parse_speeches(DATE, []))
+    # parse_speeches keeps the narrow legacy interface even for an empty day.
+    assert list(s) == [*parse_speeches(DATE, []), "correction_id", "cos_phase"]
 
 
 def test_title_stacking_and_office():

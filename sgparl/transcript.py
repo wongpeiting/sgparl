@@ -9,7 +9,7 @@ import re
 
 from bs4 import Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 
-from sgparl.utils import _PREFIXES
+from sgparl.utils import _PREFIXES, bare_member_name, get_mp_name
 from sgparl.cos import DASH
 
 
@@ -171,7 +171,7 @@ def _is_label(value):
         or _PERSON.match(value) or _GROUP.fullmatch(value)))
 
 
-def _label(runs, raw):
+def _label(runs, raw, *, budget_section=None):
     """Only recognise a label at the beginning, optionally after a question number."""
     short = _LIST.sub("", raw)
     # Work on leading bold runs, including adjacent fragments and nested spans.
@@ -189,6 +189,17 @@ def _label(runs, raw):
             tail = short[len(name):].lstrip()
             if not tail or tail.startswith(":") or _QUESTION.match(tail):
                 return name, tail.removeprefix(":").strip(), "printed"
+        # A few COS turns omit the honorific. Require a bold, colon-delimited
+        # name and seat, and a separate titled label for the same person in
+        # this section. A title-cased heading alone is insufficient.
+        if budget_section is not None and raw.startswith(name):
+            tail = raw[len(name):].lstrip()
+            member = bare_member_name(name) if tail.startswith(":") else ""
+            if member:
+                for tag in budget_section.find_all(["b", "strong"]):
+                    other = _space(tag.get_text()).partition(":")[0].strip()
+                    if _PERSON.match(other) and get_mp_name(other) == member:
+                        return name, tail[1:].strip(), "printed"
     # Do not interpret "Mr Speaker, ...", a quoted name, a ratio, or a
     # reference to a minister in ordinary prose as a fresh speaker.
     # In an ongoing reply, "Ms X asked the Ministry ..." reports a request.
@@ -253,7 +264,7 @@ def iter_events(soup, *, budget=False):
         previous_speech = resume = None
         raw = _space("".join(t[0] for t in runs))
         emphasis = all(b or i or not _space(s) for s, b, i in runs)
-        label, body, attribution = _label(runs, raw)
+        label, body, attribution = _label(runs, raw, budget_section=soup if budget else None)
         if tag == "tr":
             yield Event(n, raw, "table", raw, heading=heading)
             introduced = ""

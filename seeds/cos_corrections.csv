@@ -1,0 +1,19 @@
+date,correction_id,label,body_sha256,member_name,role
+2016-04-07,low-yen-ling,Mr Low Thia Khiang,06ad33d422e515cbeb5860d32baf20b453d124248e6fd280a9d634f21e8d9564,Low Yen Ling,reply
+2016-04-14,supply-160414-report,The Senior Minister of State for Finance (Ms Indranee Rajah),e117776edb5ce39272290b01ad1a102f675b93d1c126f2bc42ede0f7ede15323,Indranee Rajah,closing_business
+2016-04-14,supply-160414-motion,Ms Indranee Rajah,aa4b64dc92bb5d10599f9b36d91fe2a6891a080415e4207b538be17d958ed9db,Indranee Rajah,closing_business
+2017-03-09,supply-170309-report,The Senior Minister of State for Finance (Ms Indranee Rajah),330d86e48af61666640148513918fb1463d61ed0654472edcd5494a2b8231246,Indranee Rajah,closing_business
+2017-03-09,supply-170309-motion,Ms Indranee Rajah,4f90522a35dc801c489160b0d6adb326c56293c4374833ca08669ccbbf221bed,Indranee Rajah,closing_business
+2018-03-06,ang-wei-neng,Mr Ang Hin Kee,3821e9041e651376432a61ec4720be4d175b6b230aff80ff235e554cb91ed11f,Ang Wei Neng,cut
+2018-03-08,supply-180308-report,The Senior Minister of State for Finance (Ms Indranee Rajah),7261da46994cd035c4e44370cce123b6db76d09df060f6494b87fea5681081ec,Indranee Rajah,closing_business
+2018-03-08,supply-180308-motion,Ms Indranee Rajah,4d643c8155a5bc5b9db35aeee441ab795a00e2681cff3b76e2a589b5e959158f,Indranee Rajah,closing_business
+2019-03-07,chair-190307,Mr Lim Biow Chuan,c917c3533d1daa2baa9b1f1d38904c9f9bc49bfd6b6ab8e915061943bcccc63b,Lim Biow Chuan,chair_call
+2019-03-08,supply-190308-report,The Second Minister for Finance (Ms Indranee Rajah),b7c2e176b787ccdb9a69d8db440e922779bb7b4704ec318870f9345cd4e5f81a,Indranee Rajah,closing_business
+2019-03-08,supply-190308-motion,Ms Indranee Rajah,4d643c8155a5bc5b9db35aeee441ab795a00e2681cff3b76e2a589b5e959158f,Indranee Rajah,closing_business
+2020-03-04,chair-200304,Mr Tan Chuan-Jin,798e900a0e29f8c74921e95dd5e1bc066e65107d3541b3ff29c579bbe7d2f45c,Tan Chuan-Jin,chair_call
+2020-03-06,supply-200306-report,The Second Minister for Finance (Ms Indranee Rajah),b7c2e176b787ccdb9a69d8db440e922779bb7b4704ec318870f9345cd4e5f81a,Indranee Rajah,closing_business
+2020-03-06,supply-200306-motion,Ms Indranee Rajah,4d643c8155a5bc5b9db35aeee441ab795a00e2681cff3b76e2a589b5e959158f,Indranee Rajah,closing_business
+2021-03-05,label-210305-v1,Mr Leong Mun Wai (Non-Constituency Member),681bc7e1cb6c44e10b1165a5d968a590f893efc728a12402ba396e0424cf0e66,Lim Wee Kiak,cut
+2021-03-05,label-210305,Lim Wee Kiak (Sembawang),7c38835330c8ca1292828d5bd2b342eb5282cc69bf8108fc61a5c1fa01b359c0,Lim Wee Kiak,cut
+2022-03-07,label-220307-v1,Mr Louis Ng Kok Kwang (Nee Soon),7bb8aa06dc4b70ff573dc485ef2a91b8c3281f4f1b2d04584ab530b6882808a5,Shawn Huang Wei Zhong,cut
+2022-03-07,label-220307,Shawn Huang Wei Zhong (Jurong),0ee394ef61ab1375a207936823d697e89cf42b07aad6dabbc43b9fb716113448,Shawn Huang Wei Zhong,cut

@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from sgparl.cli import _atomic_write, _resume
+from sgparl.corrections import apply_reviews
 from sgparl.enrich import resolve_role_titles
 from sgparl.utils import get_mp_name
 
@@ -19,6 +20,7 @@ def _refresh(path):
         raise ValueError(f"{path} is missing {sorted(required - set(df))}")
     old = df.get("member_name", pd.Series("", index=df.index))
     df["member_name"] = df["member_name_original"].map(get_mp_name)
+    apply_reviews(df)
     df = resolve_role_titles(df)
     changed = old.ne(df["member_name"])
     # A changed identity invalidates the old member lookup. Do not silently
@@ -57,7 +59,9 @@ def _read_export(path):
     dates = None
     if _managed(path):
         state = json.loads((path.parent / ".sgparl.json").read_text(encoding="utf8"))
-        if not isinstance(state, dict) or state.get("schema") not in {"legacy-v1", "modern-v1"}:
+        if not isinstance(state, dict) or state.get("schema") not in {
+            "legacy-v1", "modern-v1", "modern-full-v1", "modern-v2", "modern-full-v2"
+        }:
             raise ValueError(f"Unsupported export manifest in {path.parent}")
         dates = _resume(path.parent, state.get("tables", {}), schema=state["schema"])
     df = _refresh(path)
@@ -73,6 +77,21 @@ def _read_export(path):
 
 def _combine(left, right):
     """Accept identical days and exact subsets. Reject conflicting versions."""
+    if "cos_phase" in left or "cos_phase" in right:
+        # A v1 row may duplicate a reviewed v2 row or belong to a larger
+        # export of that day. Keep its known phase regardless of input order.
+        frames = [left.copy(), right.copy()]
+        for frame in frames:
+            if "cos_phase" not in frame:
+                frame["cos_phase"] = ""
+        known = pd.concat([f.loc[f.cos_phase.ne(""), ["speech_id", "cos_phase"]]
+                           for f in frames]).drop_duplicates()
+        if known.speech_id.duplicated().any():
+            raise ValueError("Conflicting COS phases for the same speech")
+        lookup = known.set_index("speech_id").cos_phase
+        for frame in frames:
+            frame["cos_phase"] = frame.speech_id.map(lookup).fillna("")
+        left, right = frames
     overlap = set(left.date) & set(right.date)
     if overlap:
         columns = sorted(set(left) & set(right))
@@ -107,7 +126,14 @@ def rebuild(sources, destination):
     if combined.speech_id.duplicated().any():
         raise ValueError("A speech ID is shared by different sitting dates.")
     if destination.exists():
-        previous = pd.read_csv(destination, usecols=["date"]).date.value_counts()
+        prior = pd.read_csv(destination, keep_default_na=False,
+                            usecols=lambda c: c in {"date", "speech_id", "cos_phase"})
+        if "cos_phase" in prior and prior.cos_phase.ne("").any():
+            known = prior.loc[prior.cos_phase.ne("")].set_index("speech_id").cos_phase
+            if ("cos_phase" not in combined or
+                    not combined.set_index("speech_id").cos_phase.reindex(known.index).equals(known)):
+                raise ValueError("Rebuild would change reviewed COS phases. Use a new --output file.")
+        previous = prior.date.value_counts()
         current = combined.date.value_counts().reindex(previous.index, fill_value=0)
         if (current < previous).any():
             raise ValueError("Rebuild would remove existing rows. Compare using a new --output file.")

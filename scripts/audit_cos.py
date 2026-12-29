@@ -9,6 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sgparl.cos import single_head
+from sgparl.cos_phases import index, match
 
 
 def read(file):
@@ -16,7 +17,7 @@ def read(file):
         yield from csv.DictReader(f)
 
 
-def audit(directory, start, stop):
+def audit(directory, start, stop, require_reviewed=False):
     csv.field_size_limit(50_000_000)
     topics = {}
     for r in read(directory / "topics.csv"):
@@ -53,6 +54,13 @@ def audit(directory, start, stop):
         hashes = {e["source_sha256"] for e in group}
         if len(hashes) != 1 or not re.fullmatch(r"[a-f0-9]{64}", next(iter(hashes))):
             raise ValueError(f"Missing events or inconsistent source fingerprints for {tid}")
+        if require_reviewed:
+            key = (topic["date"], head, next(iter(hashes)))
+            if key not in index() or not {"member_name", "cos_phase", "correction_id"} <= group[0].keys():
+                raise ValueError(f"Missing COS review or changed source for {tid}")
+            expected = match(key, group)
+            if any(e["cos_phase"] != expected.get(e["speech_id"], "") for e in group):
+                raise ValueError(f"Reviewed COS phase mismatch for {tid}")
         text = defaultdict(list)
         for n, event in enumerate(group, 1):
             if int(event["event_order"]) != n or event["date"] != topic["date"]:
@@ -67,6 +75,10 @@ def audit(directory, start, stop):
                     or not event["member_name_original"]
                     or event["member_name_original"] != row["member_name_original"]):
                 raise ValueError(f"Broken attribution link {tid} at {n}")
+            if "cos_phase" in event or "cos_phase" in row:
+                for field in ("member_name", "correction_id", "cos_phase"):
+                    if event.get(field) != row.get(field):
+                        raise ValueError(f"Broken {field} link {tid} at {n}")
             text[sid].append(event["text"])
         for sid, pieces in text.items():
             if " ".join(pieces) != speeches.pop(sid)["text"]:
@@ -91,8 +103,10 @@ if __name__ == "__main__":
     parser.add_argument("--stop", type=int, default=2026)
     parser.add_argument("--expect", type=int, help="Fail if the number of sections differs")
     parser.add_argument("--csv", type=Path)
+    parser.add_argument("--require-reviewed", action="store_true",
+                        help="Require reviewed v2 sections and the recorded speech phases")
     args = parser.parse_args()
-    results = audit(args.directory, args.start, args.stop)
+    results = audit(args.directory, args.start, args.stop, args.require_reviewed)
     if args.expect is not None and len(results) != args.expect:
         raise SystemExit(f"Expected {args.expect} sections, found {len(results)}")
     if args.csv:

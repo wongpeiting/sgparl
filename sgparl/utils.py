@@ -1,7 +1,9 @@
+import csv
 import re
 
 import pandas as pd
 from functools import lru_cache
+from pathlib import Path
 import warnings
 
 
@@ -34,6 +36,23 @@ _PREFIXES = (
     r"|Tun|Dato|Tuan"        # Honorary
     r"|Hon\.?|Er|Ir"         # Engineering / honorary
 )
+
+
+@lru_cache(maxsize=1)
+def _member_names():
+    """A spelling check only. Never use the full list to infer dates or party."""
+    path = Path(__file__).resolve().parents[1] / "seeds" / "member.csv"
+    if not path.exists():
+        return frozenset()
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return frozenset(row["mp_name"] for row in csv.DictReader(f))
+
+
+def bare_member_name(label):
+    """A known full name with a constituency, printed without an honorific."""
+    match = re.fullmatch(r"([A-Z][a-z]+(?:[ -][A-Z][a-z]+){1,5}) "
+                         r"\([A-Z][a-z]+(?:[ -][A-Z][a-z]+){0,4}\)", label)
+    return match[1] if match and match[1] in _member_names() else ""
 
 
 def get_mp_name(x):
@@ -99,8 +118,7 @@ def get_mp_name(x):
         name = re.sub(r"\s+and\s+(?:Mr|Mrs|Dr|Prof)\b.*$", "", name)
         return name.strip()
 
-    # Fallback: no recognized prefix found
-    return ""
+    return bare_member_name(x)
 
 
 def count_syllables(word):

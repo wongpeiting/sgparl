@@ -159,6 +159,57 @@ against the original report before publication. Word totals measure printed
 text, including translations and written answers where present. They cannot
 establish speaking time.
 
+### Reproducing the 2016–2026 COS review
+
+The modern CLI and `parse_debate` carry two review fields on speeches
+and their linked events. The older `parse_speeches` helper returns its
+original columns. Use a fresh output directory for a v2 extraction.
+The importer refuses to append to a v1 checkpoint. Legacy exports are unchanged.
+
+- `correction_id` points to `seeds/cos_corrections.csv`. Rules match a date,
+  printed label and SHA-256 of the whitespace-normalised speech. Sixteen
+  decisions cover four speaker credits, two calls by the Chair and ten
+  pieces of closing business. Two extra fingerprints recognise older
+  encodings of the same passages during CSV refresh. The 2018 maritime
+  question is a reviewed attribution to Ang Wei Neng despite a printed
+  Ang Hin Kee label. Treat this as an inference. Inspect `source_text` and
+  `member_name_original` alongside the analytical `member_name`.
+- `cos_phase` comes from `seeds/cos_phases.csv`. The fields are `cut`
+  (a presentation or part of one), `reply`, `later` (including clarifications),
+  `procedure`, `withdrawal` and `false_start`. The 5,940 cut passages
+  do **not** count filings or unique speeches. Shared headings, restarts
+  and multiple filings break that equivalence. Group the register by
+  `person_id` for the 153 presenters. Keep supplementary estimates separate.
+- A new or revised single-head report gives its ordinary speech rows
+  `unreviewed`. Blanks are outside that classification, including Chair
+  dialogue. For a known HTML digest, changed speaker credits, text or
+  speech boundaries stop the import. Review changes before replacing
+  either seed. Reordering unrelated topics does not shift a phase.
+
+For a repeatable offline run, set `FREEZE` to the extracted research
+archive containing `cos_inputs` and `COS_cut_register_v2`. It includes
+the 74 annual dates and two further dates for supplementary coverage.
+The review supplies external filing evidence, dated identities and
+editorial decisions that Hansard alone cannot reconstruct. The code
+repository includes the derived review index and fingerprints. Keep
+the research archive separately.
+
+```bash
+FREEZE=/path/to/sgparl_v2
+python -m sgparl --input-dir "$FREEZE/cos_inputs" --date $(cat "$FREEZE/cos_dates.txt") --with-events --output data/cos-v2
+python scripts/audit_cos.py data/cos-v2 --expect 250 --require-reviewed
+python scripts/build_cos_register.py --modern data/cos-v2 --review "$FREEZE/COS_cut_register_v2" --out data/roster-v2
+python scripts/export_cos_phases.py --review data/roster-v2 --out data/phases-v2.csv
+cmp seeds/cos_phases.csv data/phases-v2.csv
+```
+
+The register builder checks its input checksums, validates event anchors
+against the new export, updates speech links and recomputes counts.
+It requires a new directory and writes 21 CSVs and a checksum manifest.
+These checks concern the fixed 2016–2026 panel. Adding a year requires
+reviewing that year and revisiting the inventory and expected totals.
+Coverage of paper filings remains incomplete in 2020, 2023 and 2025.
+
 ### Checking a COS research export
 
 Use an export with `--with-events`. An offline audit checks the single-head
@@ -227,6 +278,8 @@ python -m sgparl.reparse --all
 # Or choose the inputs and a new output explicitly
 python -m sgparl.reparse --all data/old-cos/speeches.csv data/cos-audit/speeches.csv --output data/comparison.csv
 ```
+
+A name refresh rechecks the credit rules and preserves existing phases. A speeches-only v1 CSV lacks the event evidence to reconstruct phases. Re-extract from snapshots for a full migration. When combining otherwise identical rows, a known phase survives either input order. Conflicting phases stop the rebuild.
 
 Without file arguments, `--all` reads existing `data/all/pre2012_v2/speeches.csv`, `data/all/speeches_post2012.csv`, `data/speeches.csv` and `data/all/speeches.csv`. It leaves source files alone. It combines disjoint dates, keeps exact duplicate rows once, and preserves the larger day when the other is an exact subset on shared columns. Conflicting overlaps stop the rebuild. If a previous result would lose rows on any date, compare using a new output file.
 

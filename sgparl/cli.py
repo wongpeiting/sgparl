@@ -325,6 +325,10 @@ def _process_one_date(date, *, with_events=False, data=None):
         "speeches": resolve_role_titles(speeches),
     }
     if with_events:
+        # Role-only labels (for example The Prime Minister) resolve in the
+        # enrichment step above, after parsing the event stream.
+        credits = dfs["speeches"].set_index("speech_id")["member_name"]
+        events["member_name"] = events["speech_id"].map(credits).fillna("")
         dfs["events"] = events
 
     dfs = _enrich_with_members(dfs)
@@ -424,7 +428,8 @@ def main():
     existing_json = any((output / f"{key}.json").exists() for key in _TABLES)
     if existing_json and not (folder / _MANIFEST).exists():
         parser.error("Unversioned JSON output exists. Use a new --output directory.")
-    schema = "modern-full-v1" if args.full_report or args.input_dir else "modern-v1"
+    # Do not silently skip dates from an older, uncorrected export.
+    schema = "modern-full-v2" if args.full_report or args.input_dir else "modern-v2"
     try:
         done = _resume(folder, tables, schema=schema)
     except (OSError, ValueError) as exc:
