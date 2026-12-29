@@ -1,0 +1,24 @@
+name: Check COS source versions
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/hansard-turns-and-evidence]
+    paths:
+      - .github/workflows/cos-panel.yml
+      - scripts/check_cos_panel.py
+      - scripts/cos_dates_2016_2026.csv
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -q -r requirements.txt
+      - run: PYTHONPATH=. python scripts/check_cos_panel.py --live

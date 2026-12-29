@@ -177,6 +177,14 @@ repeated spaces without changing the original title. Live probes with
 `--cos` include historical regression dates as well as 2025 and 2026.
 An internally consistent link can still carry an incorrect speaker.
 
+To check for source revisions, run `PYTHONPATH=. python scripts/check_cos_panel.py --export data/modern`
+and repeat with `--live` in place of `--export data/modern`. The reference
+inventory covers 74 dates. Compare the emitted PANEL records by date, head
+and occurrence. Each includes the original HTML hash, a lower-case
+alphanumeric text hash, and word totals by hashed name label. Label hashes
+are diagnostic join keys. Verify identity and role separately. A successful
+live run checks the inventory and does not guarantee unchanged content.
+
 For member comparisons, check the printed person against the sitting's
 attendance list and dated appointment evidence. An office holder can
 present a cut under a personal label. The `is_appointment` field describes
