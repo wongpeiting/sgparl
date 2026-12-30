@@ -39,11 +39,18 @@ def _presenters(passages):
     return len({r["person_id"] for r in passages})
 
 
-def _roster(passages, parts, filings, register):
+def _roster(passages, parts, filings, register, paper_2023):
     fields = ("year", "head", "person_id")
     groups = _group(passages, *fields)
     earlier = _group(filings, *fields)
     later = _index(rows(register / "member_head_year.csv"), *fields)
+    complete = _group(paper_2023, *fields)
+    require(complete.keys() == {k for k in later if k[0] == "2023"},
+            "Changed 2023 filer identities or heads")
+    for key, entries in complete.items():
+        later[key].update(paper_entries_seen=str(len(entries)), paper_scope="listed",
+                          notice_letters=_join(e["letter"] for e in entries),
+                          filing_pages=_join(e["paper_url"] for e in entries))
     require(not earlier.keys() & later.keys(), "Overlapping filing registers")
     # A missing page does not erase an independently recorded contribution.
     observed_only = groups.keys() - earlier.keys() - later.keys()
@@ -243,7 +250,7 @@ def presenter_index(people, passages):
     """One row per presenter-year, with a checkable example for each head."""
     groups = _group(passages, "year", "person_id")
     scope = {"2007": "Hansard only", "2010": "partial paper",
-             "2020": "paper short by one", "2023": "missing first supplement",
+             "2020": "paper short by one",
              "2025": "paper short by one"}
     result = []
     for member in people:
@@ -266,7 +273,42 @@ def presenter_index(people, passages):
     return result
 
 
-def summarise(passages, sections, filings, controls, register, out):
+def annual_exceptions(people, roster, filings, register):
+    """Expose the cases that could change an annual presenter count, by head."""
+    absent = {(p["year"], p["person_id"]) for p in people if not p["passages"]}
+    early = _group(filings, "year", "head", "person_id")
+    late = _index(rows(register / "member_head_year.csv"), "year", "head", "person_id")
+    result = []
+    for r in roster:
+        y, h, person = r["year"], r["head"], r["person_id"]
+        if (y, person) not in absent:
+            continue
+        require(not r["passages"] and r["paper_entries_seen"], f"Check listing {y} {h} {person}")
+        key = y, h, person
+        if key in early:
+            group = early[key]
+            events = _join(e.get("reference") or e.get("chair_event") for e in group)
+            notes = _join(e.get("review_note") for e in group)
+        else:
+            m = late[key]
+            events = m["review_topic"] + "#" + m["review_event"] if m["review_event"] else ""
+            notes = ""
+            if (y, h, r["name"]) == ("2022", "I", "Carrie Tan"):
+                require(events == "2022-03-10-T-010#311", "Check MSF clarification")
+                events = ("2022-03-09-T-011#66 | 2022-03-09-T-011#123 | "
+                          "2022-03-10-T-010#266 | " + events)
+                notes = ("The Chair reported her unavailable twice on 9 March. "
+                         "Her turn on 10 March followed the call for clarifications.")
+        item = {k: r[k] for k in ("year", "name", "person_id", "head", "portfolio",
+                                   "paper_entries_seen", "letters", "status", "notes")}
+        result.append(dict(item, review_events=events, review_details=notes,
+                           filing_pages=r["filing_pages"]))
+    require({(r["year"], r["person_id"]) for r in result} == absent,
+            "Missing annual exception")
+    return sorted(result, key=itemgetter("year", "name", "head"))
+
+
+def summarise(passages, sections, filings, controls, register, out, paper_2023):
     """Reconcile the filing registers, member-year lists and annual counts."""
     parts = _group(sections, "year", "head")
     by_head = _group(passages, "year", "head")
@@ -274,10 +316,14 @@ def summarise(passages, sections, filings, controls, register, out):
             "Reviewed heads and passage heads differ")
     _index(passages, "passage_id")
     _index(filings, "entry_id")
-    roster = _roster(passages, parts, filings, register)
+    roster = _roster(passages, parts, filings, register, paper_2023)
     people = _speakers(roster)
     members = _group(roster, "year", "head")
     checks = _index(rows(register / "filing_checks.csv"), "year")
+    checks["2023"].update(paper_name_entries=len(paper_2023),
+                          paper_notices=len({e["notice_id"] for e in paper_2023}))
+    require(checks["2023"]["paper_name_entries"] == int(checks["2023"]["announced"])
+            and checks["2023"]["paper_notices"] == 649, "2023 filing count changed")
     announcements = _index(controls, "year")
     sittings = _group(sections, "year")
     require(sittings.keys() == announcements.keys(), "Missing COS year or announcement")
@@ -299,6 +345,10 @@ def summarise(passages, sections, filings, controls, register, out):
             if year >= "2007" and head != "Z":
                 participation.extend(_participation(item, turns, totals))
 
+    exceptions = annual_exceptions(people, roster, filings, register)
+    require(len(exceptions) == 57 and len(_group(exceptions, "year", "person_id")) == 13
+            and _sum(exceptions, "paper_entries_seen") == 101, "Check annual exceptions")
+    write(out / "listed_without_cut.csv", exceptions)
     write(out / "member_head_year.csv", roster)
     write(out / "COS_speakers_2011-2026.csv", [p for p in people if p["year"] >= "2011"])
     write(out / "COS_speakers_2007-2026.csv", people)

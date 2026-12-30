@@ -183,6 +183,12 @@ are discarded. The core speaker, text and filing results work without it.
 | 2007–2010 | The review adds 58, 58, 56 and 61 presenters. The 2007 paper remains missing. The 2010 scan skips printed pages 5–6. The 2008 and 2009 totals each include one Head Z increase, separated from cuts in increases_2007-2009.csv. See filing_links_2008-2010.csv and missing_pages_2010.csv. |
 | 2011–2026 | `COS_cut_passages_2011-2026.csv` has 8,140 passages. Count `passage_id` once even when it links to several filings. In the speaker and member–head tables filter `status` to `recorded cut` to count presenters. |
 
+The history rebuild overlays the recovered [original Supplement 17](https://www.parliament.gov.sg/api/media/391dbb90-058f-4f94-a4f2-8dc301a250ea/cos-2023---ops-final.pdf) after checking the frozen v3 data. Use `filing_links_2023.csv` for the complete paper and its page references. Its 661 named entries cover 649 notices, including 57 entries missing from the 27 February reprint. Hany Soh’s PMO U(j) was called without a recorded presentation. All 68 annual presenters remain.
+
+Use `listed_without_cut.csv` to inspect 13 member-years where filings exist but no annual cut turn was located. It includes references when available. A member could speak elsewhere, ask a clarification or send in a submission. The paper totals for 2020 and 2025 each remain one entry below the announcement.
+
+The reviewed `clean_words` excludes bracketed vernacular references, common language labels, four replies with no further point in 2007 and a procedural aside in 2023. The five turns remain in the transcript and turn counts. All annual presenters have at least one passage with positive word count. Two 2007 member–head pairs have only a procedural turn.
+
 Use the history command for the reviewed credits. The raw legacy tables preserve source groupings. In particular, the 2010 contributions by Christopher de Souza and Laurence Wee share a raw speech ID. The review splits them by event boundaries. The opening-only pilot is superseded by opening_comparison_2007-2010.csv. It measures how many presenter appearances the shortcut missed.
 
 The command checks 217 saved reports, including two additional dates
@@ -267,7 +273,7 @@ Keep the original v2 archive intact for its 76 offline source reports.
 
 These checks concern the fixed 2016–2026 panel. Adding a year requires
 reviewing that year and revisiting the inventory and expected totals.
-Coverage of paper filings remains incomplete in 2020, 2023 and 2025.
+For the corrected 2023 paper and speaker tables use [the history rebuild](#rebuilding-cos-history). The standalone v3 command intentionally reproduces the older edition.
 
 ### Checking a COS research export
 

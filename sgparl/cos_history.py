@@ -25,7 +25,21 @@ RECOVERED = {
     ("2013-03-08-T-009", 221): (219, "Zaqy Mohamad", "MND2013"),
     **{("2015-03-09-T-003", i): (381, "Seng Han Thong", "MOM2015") for i in range(383, 386)},
 }
+# Keep each recorded turn in the roster. These single events are procedure
+# for both the cut and whole-debate word counts. Check against the filing
+# review in passage() so that a changed treatment cannot go unnoticed.
+PROCEDURAL_TURNS = {
+    ("2007-03-02-T-005", 26): "no_further_point",
+    ("2007-03-02-T-008", 100): "no_further_point",
+    ("2007-03-03-T-004", 107): "no_further_point",
+    ("2007-03-09-T-006", 187): "no_further_point",
+    ("2023-03-06-T-008", 599): "procedural aside",
+}
 WORDS = re.compile(r"[^\W_]+(?:['’‐‑-][^\W_]+)*")
+LANGUAGE = re.compile(
+    r"^\(In (?:Mandarin|Malay|Tamil|English|Chinese|Cantonese)\s*\)\s*:?\s*", re.I | re.M)
+VERNACULAR_NOTE = re.compile(
+    r"\[(?:For\s+vernacular\b|Please\s+refer\s+to[^\[\]]*?\bvernacular\b)[^\[\]]*?\]", re.I)
 EVIDENCE = ("event_order", "kind", "heading", "member_name_original", "attribution",
             "language", "text", "speech_id", "source_text")
 
@@ -62,8 +76,9 @@ def digest(text):
 
 
 def cleaned_words(text):
-    text = re.sub(r"^\(In (Mandarin|Malay|Tamil|English|Chinese)\)\s*:?\s*", "", text, flags=re.I)
-    text = re.sub(r"^\[Please refer to [^\]]*?Vernacular Speech\.?\]\s*", "", text, flags=re.I)
+    """Exclude language labels and bracketed directions, including across page breaks."""
+    text = LANGUAGE.sub("", text)
+    text = VERNACULAR_NOTE.sub(" ", text)
     return len(WORDS.findall(text))
 
 
@@ -129,6 +144,7 @@ def check_sections(events, spans, portfolios):
         omitted = {i for part in r["omit"].split() for i in interval(part)}
         require(omitted <= set(numbers), f"Bad procedure exclusion {t}")
         counts = Counter()
+        speech_parts = defaultdict(list)
         for i, e in zip(numbers, group):
             require((t, i) not in heads, f"Overlapping heads {t}#{i}")
             heads[t, i] = h
@@ -137,10 +153,15 @@ def check_sections(events, spans, portfolios):
                 counts["recovered_words"] += cleaned_words(e["text"])
                 counts["debate_words"] += cleaned_words(e["text"])
             elif e["kind"] == "speech":
-                field = "excluded_procedure_words" if i in omitted else "debate_words"
-                counts[field] += cleaned_words(e["text"])
+                procedure = i in omitted or (t, i) in PROCEDURAL_TURNS
+                field = "excluded_procedure_words" if procedure else "debate_words"
+                # Six editorial notes cross legacy page/column boundaries.
+                # Join only within a single speech and the same counting field.
+                speech_parts[field, e["speech_id"] or i].append(e["text"])
             elif e["kind"] == "unattributed":
                 counts["unassigned_words"] += cleaned_words(e["text"])
+        for (field, _), parts in speech_parts.items():
+            counts[field] += cleaned_words("\n\n".join(parts))
         sections.append(dict(year=t[:4], head=h, portfolio=portfolios[t[:4], h], date=t[:10],
                              topic_id=t, start=r["start"], end=r["end"], events=len(group),
                              source_sha256=group[0]["source_sha256"], **{k: counts[k] for k in (
@@ -194,6 +215,10 @@ def passage(s, day, m, group, title, basis, evidence, correction="", flags="", t
     first, last = group[0], group[-1]
     t = first["topic_id"]
     text = "\n\n".join(e["text"] for e in group)
+    procedure = PROCEDURAL_TURNS.get((t, int(first["event_order"])))
+    if procedure or treatment in PROCEDURAL_TURNS.values():
+        require(procedure == treatment and len(group) == 1,
+                f"Changed procedural turn at {t}#{first['event_order']}")
     whole = " ".join(e["text"] for e in group) == s["text"]
     return dict(year=t[:4], date=t[:10], parliament=day["parliament"], session=day["session"],
                 head=m["head"], portfolio=m["portfolio"], name=m["roll_name"], person_id=m["person_id"],
@@ -207,7 +232,8 @@ def passage(s, day, m, group, title, basis, evidence, correction="", flags="", t
                 attribution_basis=basis, roll_flags=flags, filing_treatment=treatment, evidence_ids=evidence,
                 source_sha256=first["source_sha256"], parser_words=s["num_words"] if whole else "",
                 review_words=len(WORDS.findall(text)), text=text,
-                passage_id=t + "-E-" + first["event_order"].zfill(5), clean_words=cleaned_words(text))
+                passage_id=t + "-E-" + first["event_order"].zfill(5),
+                clean_words=0 if procedure else cleaned_words(text))
 
 
 def earlier_passages(events, heads, sitting, speeches, present, links, portfolios):
@@ -319,6 +345,7 @@ def enrich_filings(filings, paper_file):
 
 def build_tables(raw, register, out, seeds=SEEDS, paper_file=None):
     """Rebuild the full panel in a staging directory from the two fresh imports."""
+    from sgparl.cos_2023 import reconcile
     from sgparl.cos_eleventh import build_early
     from sgparl.cos_tables import summarise
     from sgparl.cos_openings import compare_screen, screen
@@ -338,6 +365,7 @@ def build_tables(raw, register, out, seeds=SEEDS, paper_file=None):
     require(all(r["person_id"] == member_id(r["name"]) for r in passages), "Changed identities")
     unresolved = [f for f in filings if not f["passage_ids"]]
     require(len(unresolved) == 80, "Expected 80 filings with no confirmed presentation")
+    paper_2023 = reconcile(register, seeds, passages, out)
     write(out / "COS_cut_passages_2011-2026.csv", passages)
     write(out / "COS_filings_1997-2026.csv", controls)
     write(out / "section_checks.csv", sections)
@@ -358,4 +386,4 @@ def build_tables(raw, register, out, seeds=SEEDS, paper_file=None):
     twenty = early + passages
     require(len(index(twenty, "passage_id")) == 9627, "Check the combined passage inventory")
     write(out / "COS_cut_passages_2007-2026.csv", twenty)
-    summarise(twenty, sections, papers + filings, controls, register, out)
+    summarise(twenty, sections, papers + filings, controls, register, out, paper_2023)
