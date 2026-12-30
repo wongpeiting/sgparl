@@ -153,16 +153,25 @@ def _gaps(events, heads, members, turns, out, seeds):
     calls = list(rows(seeds / "calls_2007.csv"))
     for call in calls:
         e = _ref(events, heads, call["chair_event"], "2007", call["head"], "chair")
-        call.update(chair_text=e["text"], source_sha256=e["source_sha256"])
+        locator = call.pop("locator")
+        call.update(openhansard_url="https://openhansard.sg/reports/" + locator,
+                    chair_text=e["text"], source_sha256=e["source_sha256"])
         ref = call["presentation"]
         if ref:
             require(by_ref[ref]["name"] == call["name"] and by_ref[ref]["head"] == call["head"],
                     f"Changed 2007 return at {ref}")
+        elif call["reason"] == "not_moving":
+            require(call["chair_event"] == "2007-03-07-T-009#80"
+                    and call["name"] + " is not moving" in e["text"]
+                    and call["outcome"] == "uncertain_separate_item"
+                    and all(by_ref[key]["name"] == call["name"] and by_ref[key]["head"] == "S"
+                            for key in ("2007-03-07-T-009#9", "2007-03-08-T-002#61")),
+                    "Revisit Seng Han Thong's two other turns and the intervening call")
         else:
             require(not any(x["year"] == "2007" and x["head"] == call["head"]
                             and x["name"] == call["name"] for x in turns),
                     f"Revisit skipped member at {call['chair_event']}")
-    require(len(calls) == 10 and sum(bool(c["presentation"]) for c in calls) == 3,
+    require(len(index(calls, "chair_event")) == 11 and sum(bool(c["presentation"]) for c in calls) == 3,
             "Changed 2007 calls")
     write(out / "chair_calls_2007.csv", calls)
 

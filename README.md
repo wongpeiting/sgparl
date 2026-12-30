@@ -189,6 +189,10 @@ Use `listed_without_cut.csv` to inspect 13 member-years where filings exist but 
 
 The reviewed `clean_words` excludes bracketed vernacular references, common language labels, four replies with no further point in 2007 and a procedural aside in 2023. The five turns remain in the transcript and turn counts. All annual presenters have at least one passage with positive word count. Two 2007 member–head pairs have only a procedural turn.
 
+### Checking gaps in the filing papers
+
+The same rebuild produces a [separate evidence review](seeds/cos_history/README.md#checking-the-four-filing-gaps). Use `subjects_2007.csv` for 359 speaker–subject observations, `chair_calls_2007.csv` for 11 procedural interventions and `COS_2010_gap_review.csv` for 28 presentations plus one call on the missing pages. Neither a heading nor an invitation establishes a printed filing. For 2020 and 2025, `modern_gap_review.csv` follows 28 existing printed entries without a linked delivery. `numerical_calls.csv` checks 143 explicit counts against their linked entries. Each year still has one more announced amendment than printed names found.
+
 Use the history command for the reviewed credits. The raw legacy tables preserve source groupings. In particular, the 2010 contributions by Christopher de Souza and Laurence Wee share a raw speech ID. The review splits them by event boundaries. The opening-only pilot is superseded by opening_comparison_2007-2010.csv. It measures how many presenter appearances the shortcut missed.
 
 The command checks 217 saved reports, including two additional dates

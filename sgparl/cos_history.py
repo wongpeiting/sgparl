@@ -387,3 +387,8 @@ def build_tables(raw, register, out, seeds=SEEDS, paper_file=None):
     require(len(index(twenty, "passage_id")) == 9627, "Check the combined passage inventory")
     write(out / "COS_cut_passages_2007-2026.csv", twenty)
     summarise(twenty, sections, papers + filings, controls, register, out, paper_2023)
+    from sgparl.cos_calls import review_calls
+    from sgparl.cos_gaps import review_gaps
+
+    review_gaps(events, early, out, seeds)
+    review_calls(register, raw, out)
